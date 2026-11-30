@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Hệ thống tạo Đề cương, ma trận, đề kiểm tra dựa trên ngân hàng câu hỏi – THCS và THPT Phú Quới</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="css/style.css" />
+  <!-- PDF.js CDN đọc file PDF Yêu cầu cần đạt -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+  <!-- Mammoth.js CDN đọc trực tiếp file Word (.docx) câu hỏi -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/mammoth/1.8.0/mammoth.browser.min.js"></script>
+  <!-- SheetJS (xlsx) CDN đọc trực tiếp file Excel (.xlsx) tựa bài học -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+  <script>
+    if (window.pdfjsLib) {
+      window.pdfjsLib.GlobalWorkerOptions.workerSrc =
+        'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+    }
+  </script>
+</head>
+<body>
+  <!-- ==================== MÀN HÌNH ĐĂNG NHẬP ==================== -->
+  <div id="loginView" class="login-wrapper">
+    <div class="login-card">
+      <div class="login-brand">
+        <div class="login-logo">PQ</div>
+        <h1 style="font-size:19px;line-height:1.35;">Hệ thống tạo Đề cương, ma trận, đề kiểm tra dựa trên ngân hàng câu hỏi</h1>
+        <p style="font-weight:700;color:var(--primary);margin-top:6px;">TRƯỜNG THCS VÀ THPT PHÚ QUỚI</p>
+        <p>Đa môn học • Trắc nghiệm, Đúng/Sai, Tự luận • Lưu trữ Google Script</p>
+      </div>
+
+      <div id="loginConnectionInfo" style="text-align:center;margin-bottom:14px;">
+        <span id="loginStatusPill" class="status-pill local">
+          <span class="status-dot"></span>
+          <span id="loginStatusText">Chế độ Local Demo</span>
+        </span>
+      </div>
+
+      <div id="loginError" class="alert alert-danger hidden"></div>
+
+      <form id="loginForm" autocomplete="off">
+        <div class="form-group">
+          <label for="loginUsername">Tên đăng nhập</label>
+          <input type="text" id="loginUsername" class="form-control" autocomplete="username" placeholder="Nhập tên đăng nhập..." required />
+        </div>
+        <div class="form-group">
+          <label for="loginPassword">Mật khẩu</label>
+          <div style="display:flex;gap:6px;">
+            <input type="password" id="loginPassword" class="form-control" autocomplete="current-password" placeholder="Nhập mật khẩu..." required />
+            <button type="button" id="btnToggleLoginPass" class="btn btn-outline btn-sm" title="Hiện/Ẩn mật khẩu">👁️</button>
+          </div>
+        </div>
+        <button type="submit" id="btnLoginSubmit" class="btn btn-primary" style="width:100%;padding:11px;font-size:14px;">
+          Đăng nhập hệ thống
+        </button>
+      </form>
+
+      <div style="margin-top:12px;text-align:center;">
+        <button type="button" id="btnToggleLoginGas" class="btn btn-outline btn-sm" style="font-size:12px;">
+          ☁️ Kết nối Google Apps Script (nếu dùng dữ liệu trường)
+        </button>
+        <div id="loginGasBox" class="hidden" style="margin-top:8px;text-align:left;background:#f8fafc;border:1px solid var(--border);border-radius:8px;padding:10px;">
+          <label style="font-size:11.5px;font-weight:600;display:block;margin-bottom:4px;">Dán URL Web App Google Script (/exec):</label>
+          <div style="display:flex;gap:6px;">
+            <input type="text" id="loginGasUrlInput" class="form-control" style="font-size:12px;padding:6px 8px;" placeholder="https://script.google.com/macros/s/.../exec" />
+            <button type="button" id="btnSaveLoginGas" class="btn btn-primary btn-sm">Lưu</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="demo-accounts-box">
+        <div><strong>Tài khoản mẫu (chế độ Local / khởi tạo GAS):</strong></div>
+        <div>• Quản trị viên: <code>admin</code> / <code>admin123</code></div>
+        <div>• Giáo viên: <code>gv_tinhoc</code> / <code>123456</code></div>
+        <div class="demo-quick-btns">
+          <button type="button" class="btn btn-outline btn-sm" id="btnQuickAdmin">Điền Admin</button>
+          <button type="button" class="btn btn-outline btn-sm" id="btnQuickTeacher">Điền Giáo viên</button>
+        </div>
+      </div>
+
+      <div style="text-align:center;margin-top:16px;font-size:12px;color:var(--text-muted);">
+        Tác giả: <strong>Nguyễn Tấn Lộc</strong> • Trường THCS và THPT Phú Quới
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== GIAO DIỆN CHÍNH ==================== -->
+  <div id="appView" class="app-layout hidden">
+    <aside class="sidebar">
+      <div class="sidebar-header">
+        <div class="sidebar-logo">PQ</div>
+        <div>
+          <div class="sidebar-title">THCS & THPT Phú Quới</div>
+          <div class="sidebar-sub">Tạo Đề cương, Ma trận &amp; Đề KT</div>
+        </div>
+      </div>
+
+      <nav class="sidebar-nav">
+        <button class="nav-item active" data-tab="dashboard">📊 Tổng quan</button>
+        <button class="nav-item" data-tab="lessons">📘 Danh mục Tựa bài</button>
+        <button class="nav-item" data-tab="standards">📚 Yêu cầu cần đạt</button>
+        <button class="nav-item" data-tab="questions">📝 Ngân hàng câu hỏi &amp; AI</button>
+        <button class="nav-item" data-tab="exam">📄 Tạo đề &amp; Ma trận</button>
+        <button class="nav-item" data-tab="studyguide">📑 Xuất Đề cương ôn tập</button>
+        <button class="nav-item" data-tab="admin" id="navAdmin">⚙️ Quản trị &amp; Môn học</button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="user-pill">
+          <div class="user-avatar" id="sidebarAvatar">NL</div>
+          <div class="user-info">
+            <div class="user-name" id="sidebarUserName">Nguyễn Tấn Lộc</div>
+            <div class="user-role" id="sidebarUserRole">Admin</div>
+          </div>
+        </div>
+        <button class="btn btn-outline btn-sm" id="btnLogout" style="width:100%;background:rgba(255,255,255,0.08);color:#fff;border-color:rgba(255,255,255,0.15);">
+          Đăng xuất
+        </button>
+        <div style="text-align:center;font-size:11px;color:#94a3b8;margin-top:10px;">
+          Tác giả: <strong style="color:#e2e8f0;">Nguyễn Tấn Lộc</strong>
+        </div>
+      </div>
+    </aside>
+
+    <main class="main-area">
+      <header class="topbar">
+        <div class="topbar-left">
+          <h2 class="page-title" id="topbarTitle">Tổng quan hệ thống</h2>
+        </div>
+        <div class="topbar-right">
+          <div class="year-selector-wrap">
+            <label for="globalSubjectSelect">Môn học:</label>
+            <select id="globalSubjectSelect"></select>
+          </div>
+          <div class="year-selector-wrap">
+            <label for="globalYearSelect">Năm học:</label>
+            <select id="globalYearSelect"></select>
+          </div>
+          <button type="button" id="btnGlobalSync" class="btn btn-outline btn-sm" title="Tải lại dữ liệu mới nhất từ hệ thống">🔄 Đồng bộ</button>
+          <span id="connectionStatusPill" class="status-pill local" title="Cấu hình URL Google Apps Script trong mục Quản trị">
+            <span class="status-dot"></span>
+            <span id="connectionStatusText">Chế độ Local Demo</span>
+          </span>
+        </div>
+      </header>
+
+      <div id="tabContent" class="content-body">
+        <!-- Nội dung từng phân hệ được render động bởi js/app.js -->
+      </div>
+
+      <footer class="app-footer no-print">
+        Hệ thống tạo Đề cương, ma trận, đề kiểm tra dựa trên ngân hàng câu hỏi — <strong>Trường THCS và THPT Phú Quới</strong> • Tác giả: <strong>Nguyễn Tấn Lộc</strong>
+      </footer>
+    </main>
+  </div>
+
+  <!-- ==================== MODAL CONTAINER ==================== -->
+  <div id="modalBackdrop" class="modal-backdrop hidden">
+    <div class="modal-box">
+      <div class="modal-header">
+        <h3 id="modalTitle">Tiêu đề</h3>
+        <button class="modal-close" id="btnCloseModal">&times;</button>
+      </div>
+      <div class="modal-body" id="modalBody"></div>
+      <div class="modal-footer" id="modalFooter"></div>
+    </div>
+  </div>
+
+  <!-- ==================== TOAST CONTAINER ==================== -->
+  <div id="toastContainer" class="toast-container"></div>
+
+  <script src="config.js"></script>
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
