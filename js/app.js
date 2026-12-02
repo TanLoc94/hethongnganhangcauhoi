@@ -10,8 +10,14 @@ import {
   isGasConnected
 } from './api.js';
 import { APP_BRAND, LEVELS, QUESTION_TYPES, STANDARD_LESSON_TITLES } from './seedData.js';
-import { parseCurriculumFile, parseLessonTitlesExcel } from './pdfImporter.js';
-import { extractTextFromWordFile, parseQuestionsFromText, classifyQuestionsWithAI } from './wordImporter.js';
+import { parseCurriculumFile, parseLessonTitlesExcel, classifyStandardsWithAI } from './pdfImporter.js';
+import {
+  extractTextFromWordFile,
+  parseQuestionsFromText,
+  classifyQuestionsWithAI,
+  buildWordClassifyPrompt,
+  parseExternalAiClassifyResult
+} from './wordImporter.js';
 import {
   generateQuestionsWithAI,
   searchQuestionsFromInternet,
@@ -27,6 +33,7 @@ import {
   renderExamPaperHtml,
   renderAnswerKeyHtml,
   renderStudyGuideHtml,
+  renderQuestionBankExportHtml,
   exportToWordDoc,
   round2
 } from './examExporter.js';
@@ -55,12 +62,14 @@ const state = {
     duration: 45,
     targetTnCount: 16,
     tnPoint: 0.25,
-    targetDsCount: 2,
-    dsPoint: 1.0,
+    targetDsCount: 8,
+    dsPoint: 0.25,
     targetTlCount: 4,
     tlPoint: 1.0
   },
   examMatrixCounts: {},
+  selectedExamLessons: [],
+  examLessonsInitKey: '',
   generatedExam: null,
   examPreviewTab: 'matrix',
   studyGuideMeta: {
@@ -68,7 +77,7 @@ const state = {
     guideTitle: 'ĐỀ CƯƠNG TIN HỌC 9 (GIỮA KÌ 1)',
     grade: '9',
     tnPointPerQ: 0.25,
-    dsPointPerQ: 1.0,
+    dsPointPerQ: 0.25,
     tlPointPerQ: 1.0,
     dateLine: 'Phú Quới, ngày 13 tháng 10 năm 2026',
     signRole1: 'KT. Hiệu trưởng',
@@ -81,6 +90,7 @@ const state = {
     showTlGuide: true,
     showAnswerTable: true,
     selectedUnits: [],
+    initializedGrade: '',
     lessonCounts: {},
     stdCounts: {}
   }
@@ -164,6 +174,22 @@ function updateConnectionPill() {
       ? 'Đang kết nối Google Sheets (GAS)'
       : 'Chế độ Local Demo (trên máy này)';
   }
+  const btnLoginDisc = $('btnLoginDisconnectGas');
+  if (btnLoginDisc) {
+    btnLoginDisc.classList.toggle('hidden', !connected);
+  }
+  const btnQuickToggle = $('btnQuickToggleGas');
+  if (btnQuickToggle) {
+    if (connected) {
+      btnQuickToggle.textContent = '⛔ Ngắt Google Sheet';
+      btnQuickToggle.style.color = 'var(--danger)';
+      btnQuickToggle.style.borderColor = '#fca5a5';
+    } else {
+      btnQuickToggle.textContent = '☁️ Kết nối Google Sheet';
+      btnQuickToggle.style.color = '#047857';
+      btnQuickToggle.style.borderColor = '#a7f3d0';
+    }
+  }
 }
 
 /* ==================== BOOTSTRAP & AUTH ==================== */
@@ -202,18 +228,62 @@ function bindStaticEvents() {
     $('btnToggleLoginGas').addEventListener('click', () => {
       const box = $('loginGasBox');
       box.classList.toggle('hidden');
-      $('loginGasUrlInput').value = getConfig().gasUrl || '';
+      const cfg = getConfig();
+      $('loginGasUrlInput').value = cfg.gasUrl || cfg.lastGasUrl || '';
     });
   }
 
   if ($('btnSaveLoginGas')) {
     $('btnSaveLoginGas').addEventListener('click', () => {
       const cfg = getConfig();
-      cfg.gasUrl = $('loginGasUrlInput').value.trim();
+      const url = $('loginGasUrlInput').value.trim();
+      cfg.gasUrl = url;
+      if (url) cfg.lastGasUrl = url;
       saveConfig(cfg);
       updateConnectionPill();
       $('loginGasBox').classList.add('hidden');
-      showToast(cfg.gasUrl ? 'Đã lưu URL Google Apps Script!' : 'Đã chuyển sang chế độ Local Demo.', 'success');
+      showToast(url ? 'Đã kết nối Google Sheet!' : 'Đã ngắt kết nối Google Sheet (Chế độ Local).', 'success');
+    });
+  }
+
+  if ($('btnLoginDisconnectGas')) {
+    $('btnLoginDisconnectGas').addEventListener('click', () => {
+      const cfg = getConfig();
+      if (cfg.gasUrl) cfg.lastGasUrl = cfg.gasUrl;
+      cfg.gasUrl = '';
+      saveConfig(cfg);
+      updateConnectionPill();
+      $('loginGasBox').classList.add('hidden');
+      showToast('Đã ngắt kết nối Google Sheet — chuyển về chế độ Local!', 'info');
+    });
+  }
+
+  if ($('btnQuickToggleGas')) {
+    $('btnQuickToggleGas').addEventListener('click', async () => {
+      const cfg = getConfig();
+      if (isGasConnected()) {
+        if (!confirm('Ngắt kết nối Google Sheet để chuyển về chế độ Local (trên máy này)?')) return;
+        cfg.lastGasUrl = cfg.gasUrl;
+        cfg.gasUrl = '';
+        saveConfig(cfg);
+        updateConnectionPill();
+        showToast('Đã ngắt kết nối Google Sheet — đang dùng dữ liệu Local!', 'info');
+        await reloadData();
+      } else {
+        const defaultUrl = cfg.lastGasUrl || '';
+        const inputUrl = prompt('Nhập hoặc xác nhận URL Google Apps Script (/exec) để kết nối Google Sheet:', defaultUrl);
+        if (inputUrl === null) return;
+        const clean = inputUrl.trim();
+        if (!clean.startsWith('https://script.google.com/')) {
+          return showToast('URL không hợp lệ! Phải bắt đầu bằng https://script.google.com/... và kết thúc bằng /exec.', 'error');
+        }
+        cfg.gasUrl = clean;
+        cfg.lastGasUrl = clean;
+        saveConfig(cfg);
+        updateConnectionPill();
+        showToast('Đã kết nối Google Sheet! Đang tải dữ liệu...', 'success');
+        await reloadData();
+      }
     });
   }
 
@@ -1201,86 +1271,201 @@ function openUploadLessonTitlesModal() {
 
 function openUploadStandardsModal() {
   const sub = currentSubject();
+  const cfg = getConfig();
+  const profiles = cfg.geminiProfiles || [];
+  let rawParsedCache = [];
   let parsedPreview = [];
+
   openModal(
-    `Upload Yêu cầu cần đạt từ PDF / CSV / JSON (${sub.name})`,
+    `📤 Upload Yêu cầu cần đạt từ PDF / CSV / JSON (${sub.name}) — AI tự gợi ý Bài học, Đơn vị KT & Chủ đề`,
     `
-      <div class="alert alert-info">
-        Hỗ trợ đọc trực tiếp file <strong>.pdf</strong> (CTGDPT 2018), <strong>.csv</strong> (Lớp, Chủ đề, Đơn vị kiến thức, Yêu cầu cần đạt) hoặc <strong>.json</strong>.
+      <div class="alert alert-info" style="font-size:12.5px;">
+        Hỗ trợ đọc trực tiếp file <strong>.pdf</strong> (CTGDPT 2018), <strong>.csv</strong> hoặc <strong>.json</strong>.<br/>
+        🤖 <strong>AI tự động phân tích 100% từng Yêu cầu cần đạt</strong> (chia nhỏ từng nhóm 20 câu) và gợi ý chính xác vào đúng <strong>Chủ đề cố định</strong>, <strong>Tựa bài học</strong> và <strong>Đơn vị kiến thức</strong>!
       </div>
       <div class="form-row">
         <div class="form-group">
-          <label>Chọn file tải lên (.pdf, .csv, .json)</label>
+          <label>1. Chọn file tải lên (.pdf, .csv, .json, .txt)</label>
           <input type="file" id="uploadStdFile" class="form-control" accept=".pdf,.csv,.json,.txt" />
         </div>
         <div class="form-group">
-          <label>Khối lớp mặc định</label>
+          <label>2. Khối lớp mặc định</label>
           <select id="uploadDefaultGrade" class="form-control">
             ${sub.grades.map((g) => `<option value="${g}">Lớp ${g}</option>`).join('')}
           </select>
         </div>
+        <div class="form-group">
+          <label>3. Cấu hình AI gợi ý (khuyên dùng Groq / Gemini)</label>
+          <select id="uploadStdAiProfile" class="form-control">
+            ${profiles.map((p) => `<option value="${escapeHtml(p.id)}" ${p.id === cfg.activeProfileId ? 'selected' : ''}>${escapeHtml(p.name)} [${escapeHtml(p.model)}]</option>`).join('')}
+          </select>
+        </div>
       </div>
-      <div id="uploadPreviewArea" style="margin-top:12px;"></div>
+      <div style="margin-bottom:8px;">
+        <button type="button" class="btn btn-ai btn-sm hidden" id="btnRerunStdAi">🤖 Chạy lại AI gợi ý với cấu hình vừa chọn</button>
+      </div>
+      <div id="uploadPreviewArea" style="margin-top:8px;"></div>
     `,
     `
       <button class="btn btn-outline" id="btnCancelUpload">Đóng</button>
-      <button class="btn btn-primary" id="btnConfirmImportStd" disabled>Lưu danh sách vào năm học ${escapeHtml(state.currentYear)}</button>
+      <button class="btn btn-primary" id="btnConfirmImportStd" disabled>✅ Lưu danh sách vào năm học ${escapeHtml(state.currentYear)}</button>
     `,
     'modal-xl'
   );
 
   $('btnCancelUpload').addEventListener('click', closeModal);
+
+  const runAiClassificationAndRender = async () => {
+    if (!rawParsedCache.length) return;
+    const area = $('uploadPreviewArea');
+    $('btnConfirmImportStd').disabled = true;
+
+    const lessonsCatalogByGrade = {};
+    const uniqueGrades = Array.from(new Set(rawParsedCache.map((x) => String(x.grade))));
+    uniqueGrades.forEach((g) => {
+      lessonsCatalogByGrade[g] = getLessonCatalogForGrade(g);
+    });
+
+    const aiRes = await classifyStandardsWithAI({
+      parsedStandards: rawParsedCache,
+      lessonsCatalogByGrade,
+      subjectTopics: sub.topics,
+      subjectName: sub.name,
+      profileId: $('uploadStdAiProfile').value,
+      onProgress: (msg) => {
+        area.innerHTML = `<div class="alert alert-info">${escapeHtml(msg)}</div>`;
+      }
+    });
+    parsedPreview = aiRes.items;
+    $('btnRerunStdAi').classList.remove('hidden');
+
+    const bannerClass = aiRes.usedRealAi ? 'alert-success' : 'alert-warning';
+    const bannerExtra = aiRes.usedRealAi
+      ? `<strong>🤖 ${escapeHtml(aiRes.providerName)}</strong> đã phân tích và gắn sẵn <strong>Chủ đề</strong>, <strong>Tựa bài học</strong> và <strong>Đơn vị kiến thức</strong> cho 100% các dòng!`
+      : `<strong>⚠️ AI trực tuyến chưa chạy được</strong> (${escapeHtml(aiRes.aiError || 'Chưa có API Key Groq/Gemini/OpenRouter')}) — đang tạm dùng <strong>NLP nội bộ</strong>. Thầy nên chọn cấu hình có API Key miễn phí (Groq / Gemini) ở mục 3 rồi bấm <em>"🤖 Chạy lại AI gợi ý"</em> để đạt độ chính xác cao nhất!`;
+
+    area.innerHTML = `
+      <div class="alert ${bannerClass}" style="font-size:12.5px;">
+        Đã trích xuất <strong>${parsedPreview.length}</strong> Yêu cầu cần đạt. ${bannerExtra}
+      </div>
+      <div class="table-wrap" style="max-height:380px;overflow-y:auto;">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th style="width:34px;text-align:center;">Chọn</th>
+              <th style="width:66px;text-align:center;">Lớp</th>
+              <th style="width:20%;">🤖 Chủ đề cố định</th>
+              <th style="width:24%;">🤖 Tựa bài học</th>
+              <th style="width:17%;">🤖 Đơn vị kiến thức</th>
+              <th>Yêu cầu cần đạt</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${parsedPreview.map((item, i) => {
+              const gLessons = lessonsCatalogByGrade[String(item.grade)] || [];
+              const hasMatchedLesson = item.lessonTitle && gLessons.some((l) => l.title === item.lessonTitle);
+              const lessonOpts = hasMatchedLesson || !item.lessonTitle
+                ? gLessons
+                : [{ title: item.lessonTitle, topic: item.topic }, ...gLessons];
+
+              return `
+                <tr>
+                  <td style="text-align:center;"><input type="checkbox" class="chk-imp-std" data-idx="${i}" checked /></td>
+                  <td style="text-align:center;"><span class="badge badge-grade">Lớp ${escapeHtml(item.grade)}</span></td>
+                  <td>
+                    <select class="form-control imp-std-topic-sel" data-idx="${i}" style="font-size:12px;padding:5px;">
+                      ${sub.topics.map((t) => `<option value="${escapeHtml(t)}" ${t === item.topic ? 'selected' : ''}>${escapeHtml(t)}</option>`).join('')}
+                    </select>
+                  </td>
+                  <td>
+                    <select class="form-control imp-std-lesson-sel" data-idx="${i}" data-grade="${escapeHtml(item.grade)}" style="font-size:12px;padding:5px;font-weight:600;color:var(--primary);">
+                      ${lessonOpts.length > 0
+                        ? lessonOpts.map((l) => `<option value="${escapeHtml(l.title)}" ${l.title === item.lessonTitle ? 'selected' : ''}>${escapeHtml(l.title)}</option>`).join('')
+                        : `<option value="${escapeHtml(item.unit)}">${escapeHtml(item.unit)}</option>`
+                      }
+                    </select>
+                  </td>
+                  <td>
+                    <input class="form-control imp-std-unit-inp" data-idx="${i}" style="font-size:12px;padding:5px 7px;" value="${escapeHtml(item.unit)}" />
+                  </td>
+                  <td style="font-size:12.5px;line-height:1.45;">
+                    <div>${escapeHtml(item.requirement)}</div>
+                    ${item.aiReason ? `<div style="font-size:11px;color:#4f46e5;background:#eef2ff;padding:2px 6px;border-radius:5px;display:inline-block;margin-top:4px;">${escapeHtml(item.aiReason)}</div>` : ''}
+                  </td>
+                </tr>
+              `;
+            }).join('')}
+          </tbody>
+        </table>
+      </div>
+    `;
+
+    // Khi giáo viên đổi Tựa bài trên 1 dòng -> tự động đồng bộ Chủ đề & Đơn vị kiến thức tương ứng
+    document.querySelectorAll('.imp-std-lesson-sel').forEach((sel) => {
+      sel.addEventListener('change', (ev) => {
+        const idx = ev.target.dataset.idx;
+        const g = ev.target.dataset.grade;
+        const chosenTitle = ev.target.value;
+        const lessonObj = (lessonsCatalogByGrade[g] || []).find((l) => l.title === chosenTitle);
+        if (lessonObj?.topic && sub.topics.includes(lessonObj.topic)) {
+          const topicSel = document.querySelector(`.imp-std-topic-sel[data-idx="${idx}"]`);
+          if (topicSel) topicSel.value = lessonObj.topic;
+        }
+        const unitInp = document.querySelector(`.imp-std-unit-inp[data-idx="${idx}"]`);
+        if (unitInp) {
+          unitInp.value = chosenTitle.replace(/^Bài\s+\d+[a-zA-Z]?\s*[.:-]\s*/i, '').trim() || chosenTitle;
+        }
+      });
+    });
+
+    $('btnConfirmImportStd').disabled = false;
+  };
+
   $('uploadStdFile').addEventListener('change', async (e) => {
     const file = e.target.files[0];
     if (!file) return;
     const area = $('uploadPreviewArea');
-    area.innerHTML = '<div class="alert alert-info">Đang phân tích file, vui lòng chờ...</div>';
+    area.innerHTML = '<div class="alert alert-info">⏳ Đang đọc file và tách danh sách Yêu cầu cần đạt...</div>';
+    $('btnConfirmImportStd').disabled = true;
+
     try {
-      parsedPreview = await parseCurriculumFile(file, $('uploadDefaultGrade').value);
-      if (parsedPreview.length === 0) {
+      rawParsedCache = await parseCurriculumFile(file, $('uploadDefaultGrade').value);
+      if (rawParsedCache.length === 0) {
         area.innerHTML = '<div class="alert alert-warning">Không trích xuất được dòng yêu cầu cần đạt nào.</div>';
-        $('btnConfirmImportStd').disabled = true;
         return;
       }
-      area.innerHTML = `
-        <div class="alert alert-success">Đã trích xuất <strong>${parsedPreview.length}</strong> Yêu cầu cần đạt. Kiểm tra và chọn các dòng muốn lưu:</div>
-        <div class="table-wrap" style="max-height:300px;overflow-y:auto;">
-          <table class="data-table">
-            <thead><tr><th style="width:36px;">Chọn</th><th>Lớp</th><th>Chủ đề</th><th>Đơn vị kiến thức</th><th>Yêu cầu cần đạt</th></tr></thead>
-            <tbody>
-              ${parsedPreview.map((item, i) => `
-                <tr>
-                  <td><input type="checkbox" class="chk-imp-std" data-idx="${i}" checked /></td>
-                  <td>Lớp ${escapeHtml(item.grade)}</td>
-                  <td>${escapeHtml(item.topic)}</td>
-                  <td>${escapeHtml(item.unit)}</td>
-                  <td>${escapeHtml(item.requirement)}</td>
-                </tr>
-              `).join('')}
-            </tbody>
-          </table>
-        </div>
-      `;
-      $('btnConfirmImportStd').disabled = false;
+      await runAiClassificationAndRender();
     } catch (err) {
       area.innerHTML = `<div class="alert alert-danger">Lỗi đọc file: ${escapeHtml(err.message)}</div>`;
       $('btnConfirmImportStd').disabled = true;
     }
   });
 
+  $('btnRerunStdAi').addEventListener('click', runAiClassificationAndRender);
+
   $('btnConfirmImportStd').addEventListener('click', async () => {
     const checkedIdxs = Array.from(document.querySelectorAll('.chk-imp-std:checked')).map((el) => Number(el.dataset.idx));
-    const toSave = checkedIdxs.map((i) => ({
-      ...parsedPreview[i],
-      schoolYear: state.currentYear,
-      subjectId: state.currentSubjectId,
-      createdBy: state.user.username
-    }));
+    const toSave = checkedIdxs.map((i) => {
+      const base = parsedPreview[i];
+      const topic = document.querySelector(`.imp-std-topic-sel[data-idx="${i}"]`)?.value || base.topic;
+      const lessonTitle = document.querySelector(`.imp-std-lesson-sel[data-idx="${i}"]`)?.value || base.lessonTitle || base.unit;
+      const unit = document.querySelector(`.imp-std-unit-inp[data-idx="${i}"]`)?.value.trim() || base.unit;
+      return {
+        grade: base.grade,
+        topic,
+        unit,
+        lessonTitle,
+        requirement: base.requirement,
+        schoolYear: state.currentYear,
+        subjectId: state.currentSubjectId,
+        createdBy: state.user.username
+      };
+    });
     if (toSave.length === 0) return showToast('Chưa chọn mục nào!', 'error');
     try {
       await api.bulkSaveStandards(toSave);
       closeModal();
-      showToast(`Đã nhập ${toSave.length} Yêu cầu cần đạt!`, 'success');
+      showToast(`Đã nhập ${toSave.length} Yêu cầu cần đạt (kèm Tựa bài, Đơn vị KT & Chủ đề AI gợi ý)!`, 'success');
       await reloadData();
     } catch (err) {
       showToast('Lỗi nhập dữ liệu: ' + err.message, 'error');
@@ -1359,14 +1544,11 @@ function renderQuestionsTab() {
               return `<div style="${isCorrect ? 'color:#047857;font-weight:700;' : ''}">${letter}. ${escapeHtml(o)} ${isCorrect ? '✓' : ''}</div>`;
             }).join('')}
           </div>`;
-        } else if (q.type === 'TNDS' && Array.isArray(q.options)) {
-          const ansParts = String(q.correctAnswer || 'Đ,Đ,S,S').split(',');
-          bodyPreview = `<div style="margin-top:6px;font-size:12.5px;color:#334155;">
-            ${q.options.map((o, i) => {
-              const isTrue = ansParts[i] !== 'S';
-              return `<div><strong>${['a', 'b', 'c', 'd'][i]})</strong> ${escapeHtml(o)}
-                <span class="badge ${isTrue ? 'badge-th' : 'badge-vdc'}" style="margin-left:4px;">${isTrue ? 'Đúng' : 'Sai'}</span></div>`;
-            }).join('')}
+        } else if (q.type === 'TNDS') {
+          const isFalse = /^s/i.test(String(q.correctAnswer || '').trim());
+          bodyPreview = `<div style="margin-top:6px;font-size:12.5px;">
+            <strong>Đáp án:</strong>
+            <span class="badge ${isFalse ? 'badge-vdc' : 'badge-th'}" style="margin-left:4px;">${isFalse ? 'Sai (S)' : 'Đúng (Đ)'}</span>
           </div>`;
         } else {
           bodyPreview = `<div style="margin-top:6px;font-size:12.5px;color:#047857;"><strong>Đáp án gợi ý:</strong> ${escapeHtml(q.correctAnswer)}</div>`;
@@ -1445,7 +1627,7 @@ function renderQuestionsTab() {
           <select id="qTypeFilter" class="form-control">
             <option value="all" ${type === 'all' ? 'selected' : ''}>Tất cả (TNKQ, Đúng/Sai, Tự luận)</option>
             <option value="TNKQ" ${type === 'TNKQ' ? 'selected' : ''}>Trắc nghiệm (A, B, C, D)</option>
-            <option value="TNDS" ${type === 'TNDS' ? 'selected' : ''}>Trắc nghiệm Đúng / Sai (4 ý)</option>
+            <option value="TNDS" ${type === 'TNDS' ? 'selected' : ''}>Trắc nghiệm Đúng / Sai (Đ/S)</option>
             <option value="TL" ${type === 'TL' ? 'selected' : ''}>Tự luận (TL)</option>
           </select>
         </div>
@@ -1475,6 +1657,9 @@ function renderQuestionsTab() {
           </div>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button class="btn btn-success btn-sm" id="btnExportFilteredQsWord" ${filteredQs.length === 0 ? 'disabled' : ''}>
+            ⬇️ Xuất Word (${filteredQs.length} câu${selectedStdObj ? ' theo YCCĐ' : ''})
+          </button>
           <button class="btn btn-danger btn-sm" id="btnDeleteSelectedQs" ${state.selectedQIds.size === 0 ? 'disabled' : ''}>
             🗑️ Xoá đã chọn (${state.selectedQIds.size})
           </button>
@@ -1543,6 +1728,24 @@ function renderQuestionsTab() {
       else state.selectedQIds.delete(id);
       renderQuestionsTab();
     });
+  });
+
+  $('btnExportFilteredQsWord').addEventListener('click', () => {
+    if (filteredQs.length === 0) return showToast('Không có câu hỏi nào để xuất!', 'error');
+    const html = renderQuestionBankExportHtml({
+      schoolName: APP_BRAND.schoolName,
+      subjectName: sub.name,
+      bookSeries: sub.bookSeries,
+      schoolYear: state.currentYear,
+      grade,
+      standardObj: selectedStdObj,
+      questions: filteredQs
+    });
+    const safeUnit = selectedStdObj
+      ? String(selectedStdObj.unit || 'YCCD').replace(/[^\p{L}\p{N}]+/gu, '_').slice(0, 35)
+      : 'TatCa';
+    exportToWordDoc(html, `CauHoi_${sub.name}_Lop${grade}_${safeUnit}.doc`);
+    showToast(`Đã xuất ${filteredQs.length} câu hỏi ra file Word (.doc) thành công!`, 'success');
   });
 
   $('btnDeleteSelectedQs').addEventListener('click', async () => {
@@ -1640,7 +1843,7 @@ function openQuestionModal(q) {
           <label>Loại câu hỏi</label>
           <select id="mqType" class="form-control">
             <option value="TNKQ" ${defaultType === 'TNKQ' ? 'selected' : ''}>Trắc nghiệm (A, B, C, D)</option>
-            <option value="TNDS" ${defaultType === 'TNDS' ? 'selected' : ''}>Trắc nghiệm Đúng / Sai (4 ý)</option>
+            <option value="TNDS" ${defaultType === 'TNDS' ? 'selected' : ''}>Trắc nghiệm Đúng / Sai (Đ/S)</option>
             <option value="TL" ${defaultType === 'TL' ? 'selected' : ''}>Tự luận (TL)</option>
           </select>
         </div>
@@ -1674,21 +1877,18 @@ function openQuestionModal(q) {
         </div>
       </div>
 
-      <!-- PHẦN TRẮC NGHIỆM ĐÚNG / SAI (4 Ý) -->
+      <!-- PHẦN TRẮC NGHIỆM ĐÚNG / SAI (MỖI Ý LÀ 1 CÂU ĐỘC LẬP) -->
       <div id="mqDsSection" class="${defaultType === 'TNDS' ? '' : 'hidden'}">
         <div class="alert alert-info" style="font-size:12.5px;">
-          <strong>Thang điểm Trắc nghiệm Đúng/Sai chuẩn:</strong> Đúng 1 ý: 0,25đ • Đúng 2 ý: 0,5đ • Đúng 3 ý: 0,75đ • Đúng 4 ý: 1,0đ (có thể chỉnh lại khi tạo đề).
+          Mỗi câu Đúng/Sai là <strong>01 phát biểu độc lập</strong> gắn với 1 Yêu cầu cần đạt và 1 Mức độ nhận thức.
         </div>
-        ${['a', 'b', 'c', 'd'].map((lbl, idx) => `
-          <div class="ds-row">
-            <strong>${lbl})</strong>
-            <input id="mqDsText${idx}" class="form-control" placeholder="Nội dung ý ${lbl})..." value="${escapeHtml(defaultType === 'TNDS' ? (opts[idx] || '') : '')}" />
-            <select id="mqDsAns${idx}" class="form-control">
-              <option value="Đ" ${dsAns[idx] !== 'S' ? 'selected' : ''}>Đúng</option>
-              <option value="S" ${dsAns[idx] === 'S' ? 'selected' : ''}>Sai</option>
-            </select>
-          </div>
-        `).join('')}
+        <div class="form-group">
+          <label>Đáp án đúng cho phát biểu trên</label>
+          <select id="mqCorrectDs" class="form-control" style="width:180px;">
+            <option value="Đ" ${!/^s/i.test(String(q?.correctAnswer || 'Đ').trim()) ? 'selected' : ''}>Đúng (Đ)</option>
+            <option value="S" ${/^s/i.test(String(q?.correctAnswer || '').trim()) ? 'selected' : ''}>Sai (S)</option>
+          </select>
+        </div>
       </div>
 
       <!-- PHẦN TỰ LUẬN -->
@@ -1739,9 +1939,8 @@ function openQuestionModal(q) {
       if (options.some((o) => !o)) return showToast('Vui lòng nhập đủ 4 đáp án A, B, C, D!', 'error');
       correctAnswer = $('mqCorrectTn').value;
     } else if (qType === 'TNDS') {
-      options = [0, 1, 2, 3].map((i) => $(`mqDsText${i}`).value.trim());
-      if (options.some((o) => !o)) return showToast('Vui lòng nhập đủ 4 ý a), b), c), d)!', 'error');
-      correctAnswer = [0, 1, 2, 3].map((i) => $(`mqDsAns${i}`).value).join(',');
+      options = [];
+      correctAnswer = $('mqCorrectDs').value === 'S' ? 'S' : 'Đ';
     } else {
       correctAnswer = $('mqCorrectTl').value.trim();
       if (!correctAnswer) return showToast('Vui lòng nhập đáp án chuẩn cho câu Tự luận!', 'error');
@@ -1794,7 +1993,7 @@ function openUploadWordModal() {
       <div class="alert alert-info" style="font-size:12.5px;">
         <strong>Định dạng file Word (.docx / .doc / .txt):</strong>
         <code>Câu 1: ...</code> | <code>A. ...</code> | <code>B. ...</code> | <code>C. ...</code> | <code>D. ...</code> | <code>Đáp án: C</code>
-        <em>(Hỗ trợ thêm Đúng/Sai a), b), c), d) + Đáp án: Đ,S,Đ,S)</em>
+        <em>(Câu Đúng/Sai ghi từng câu: <code>Câu 2: Phát biểu...</code> + <code>Đáp án: Đ</code> hoặc <code>S</code>; nếu file cũ có dạng 4 ý a,b,c,d phần mềm tự động tách thành 4 câu độc lập!)</em>
       </div>
 
       <div class="form-row">
@@ -1810,15 +2009,18 @@ function openUploadWordModal() {
         </div>
       </div>
 
-      <!-- CHỌN 2 CHẾ ĐỘ: AI HOẶC THỦ CÔNG -->
+      <!-- CHỌN 3 CHẾ ĐỘ: COPY SANG AI WEB / AI API / THỦ CÔNG -->
       <div style="background:#f8fafc;border:1px solid var(--border);border-radius:10px;padding:12px 14px;margin-bottom:12px;">
         <div style="font-weight:700;margin-bottom:8px;">3. Chọn chế độ gán Đơn vị kiến thức &amp; Mức độ nhận thức:</div>
-        <div style="display:flex;gap:18px;flex-wrap:wrap;margin-bottom:8px;">
-          <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-weight:600;">
-            <input type="radio" name="uwMode" value="ai" checked /> 🤖 Chế độ AI tự động gợi ý từng câu
+        <div style="display:flex;gap:14px;flex-wrap:wrap;margin-bottom:8px;">
+          <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-weight:600;color:#4338ca;">
+            <input type="radio" name="uwMode" value="copy_ai" checked /> 📋 Copy sang ChatGPT / Gemini Web (chấm Mức độ &amp; YCCĐ rồi dán lại để nạp)
           </label>
           <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-weight:600;">
-            <input type="radio" name="uwMode" value="manual" /> ✋ Chế độ Thủ công (tự chọn Đơn vị kiến thức &amp; Mức độ)
+            <input type="radio" name="uwMode" value="ai" /> 🤖 AI tự động gợi ý từng câu (API)
+          </label>
+          <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-weight:600;">
+            <input type="radio" name="uwMode" value="manual" /> ✋ Thủ công (tự chọn sẵn 1 YCCĐ &amp; Mức độ)
           </label>
         </div>
 
@@ -1895,6 +2097,185 @@ d) Thông tin không có ích gì cho việc ra quyết định.
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   });
 
+  const renderWordPreviewTable = (grade, gradeStds, modeBanner, showCopyAiPanel = true) => {
+    const area = $('uwPreviewArea');
+    const promptForExternalAi = buildWordClassifyPrompt({
+      parsedQuestions: classifiedItems,
+      standards: gradeStds,
+      subjectName: sub.name,
+      grade
+    });
+
+    const copyAiPanelHtml = showCopyAiPanel ? `
+      <div style="background:#eef2ff;border:1px solid #c7d2fe;border-radius:10px;padding:12px 14px;margin-bottom:12px;">
+        <div style="font-weight:700;color:#3730a3;margin-bottom:6px;">
+          📋 Chép câu hỏi sang ChatGPT / Gemini Web để tham khảo Mức độ nhận biết &amp; Yêu cầu cần đạt, sau đó dán kết quả về để nạp:
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+          <button type="button" class="btn btn-primary btn-sm" id="btnCopyUwAiPrompt">📋 Copy lệnh + ${classifiedItems.length} câu hỏi vừa nhận dạng</button>
+          <a href="https://chatgpt.com/" target="_blank" rel="noopener" class="btn btn-outline btn-sm" style="text-decoration:none;">↗️ Mở ChatGPT</a>
+          <a href="https://gemini.google.com/" target="_blank" rel="noopener" class="btn btn-outline btn-sm" style="text-decoration:none;">↗️ Mở Gemini Web</a>
+          <a href="https://claude.ai/" target="_blank" rel="noopener" class="btn btn-outline btn-sm" style="text-decoration:none;">↗️ Mở Claude</a>
+          <button type="button" class="btn btn-outline btn-sm" id="btnToggleUwPromptText">👁️ Xem / Chép thủ công đoạn lệnh</button>
+        </div>
+        <textarea id="uwPromptRawBox" class="form-control hidden" rows="5" readonly style="font-size:12px;margin-bottom:8px;background:#fff;">${escapeHtml(promptForExternalAi)}</textarea>
+        <div class="form-group" style="margin-bottom:8px;">
+          <label style="font-size:12px;font-weight:700;color:#1e293b;">Bước 2: Dán kết quả phân loại Mức độ &amp; YCCĐ từ ChatGPT / Gemini Web vào đây:</label>
+          <textarea id="uwExternalAiPaste" class="form-control" rows="4" style="font-size:12.5px;" placeholder="Dán kết quả AI trả lời vào đây (VD: Câu 1 | YCCĐ: 0 | Mức độ: NB | Lý do: ... hoặc mảng JSON)"></textarea>
+        </div>
+        <button type="button" class="btn btn-ai btn-sm" id="btnApplyExternalAiResult">✅ Áp dụng Mức độ &amp; Yêu cầu cần đạt từ AI vào bảng bên dưới</button>
+      </div>
+    ` : '';
+
+    area.innerHTML = `
+      <div class="alert alert-success">
+        Đã nhận dạng thành công <strong>${classifiedItems.length}</strong> câu hỏi! ${modeBanner}
+      </div>
+      ${copyAiPanelHtml}
+      <div class="table-wrap" style="max-height:360px;overflow-y:auto;">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th style="width:34px;">Nạp</th>
+              <th style="width:40%;">Câu hỏi, Đáp án &amp; Gợi ý</th>
+              <th style="width:36%;">Đơn vị kiến thức / Yêu cầu cần đạt</th>
+              <th style="width:155px;">Mức độ nhận thức</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${classifiedItems.map((item, idx) => {
+              const matchedStd = gradeStds.find((s) => s.id === item.standardId) || gradeStds[0];
+              const lvlInfo = LEVELS[item.level] || LEVELS.NB;
+
+              let optionsPreviewHtml = '';
+              let answerFullText = escapeHtml(item.correctAnswer || '');
+              if (item.type === 'TNKQ' && Array.isArray(item.options) && item.options.length > 0) {
+                const letters = ['A', 'B', 'C', 'D'];
+                const ansIdx = letters.indexOf(String(item.correctAnswer || '').trim().toUpperCase());
+                const ansOptText = ansIdx >= 0 && item.options[ansIdx] ? item.options[ansIdx] : '';
+                if (ansOptText) {
+                  answerFullText = `<strong>${escapeHtml(item.correctAnswer)}</strong> — ${escapeHtml(ansOptText)}`;
+                }
+                optionsPreviewHtml = `<div style="margin-top:4px;font-size:12px;color:#475569;line-height:1.4;">
+                  ${item.options.map((opt, oi) => {
+                    const ltr = letters[oi];
+                    const isRight = oi === ansIdx;
+                    return `<div style="${isRight ? 'color:#047857;font-weight:700;' : ''}">${ltr}. ${escapeHtml(opt)}${isRight ? ' ✓' : ''}</div>`;
+                  }).join('')}
+                </div>`;
+              } else if (item.type === 'TNDS') {
+                const isFalse = /^s/i.test(String(item.correctAnswer || '').trim());
+                answerFullText = `<strong>${isFalse ? 'Sai (S)' : 'Đúng (Đ)'}</strong>`;
+              }
+
+              return `
+                <tr>
+                  <td style="text-align:center;"><input type="checkbox" class="chk-uw-item" data-idx="${idx}" checked /></td>
+                  <td>
+                    <span class="badge ${QUESTION_TYPES[item.type]?.badgeClass || 'badge-tn'}">${QUESTION_TYPES[item.type]?.short || item.type}</span>
+                    <strong>Câu ${idx + 1}:</strong> ${escapeHtml(item.content)}
+                    ${optionsPreviewHtml}
+                    <div style="font-size:12px;color:#047857;background:#ecfdf5;border:1px solid #a7f3d0;padding:4px 8px;border-radius:6px;margin-top:5px;">
+                      <strong>Đáp án:</strong> ${answerFullText}
+                    </div>
+                    ${item.aiReason ? `<div style="font-size:11.5px;color:#4f46e5;background:#eef2ff;padding:4px 8px;border-radius:6px;margin-top:5px;">${escapeHtml(item.aiReason)}</div>` : ''}
+                  </td>
+                  <td>
+                    <div id="uwUnitLabel_${idx}" style="font-size:12px;color:#0f172a;margin-bottom:5px;line-height:1.4;">
+                      ${matchedStd?.lessonTitle ? `<div><span class="badge badge-tn">📘 ${escapeHtml(matchedStd.lessonTitle)}</span></div>` : ''}
+                      <div style="font-weight:700;margin-top:2px;">📌 Đơn vị: <span style="color:var(--primary);">${escapeHtml(matchedStd?.unit || '')}</span></div>
+                      <div style="font-size:11.5px;color:#334155;margin-top:2px;">🎯 ${escapeHtml(matchedStd?.requirement || '')}</div>
+                    </div>
+                    <select class="form-control uw-std-sel" data-idx="${idx}" style="font-size:12px;padding:6px;">
+                      ${gradeStds.map((s) => `<option value="${s.id}" ${s.id === item.standardId ? 'selected' : ''}>[${escapeHtml(s.unit)}] ${escapeHtml(s.requirement.slice(0, 78))}</option>`).join('')}
+                    </select>
+                  </td>
+                  <td>
+                    <div id="uwLvlBadge_${idx}" style="margin-bottom:4px;">
+                      <span class="badge ${lvlInfo.badgeClass}">Mức: ${lvlInfo.short}</span>
+                    </div>
+                    <select class="form-control uw-lvl-sel" data-idx="${idx}" style="font-size:12px;padding:6px;">
+                      ${Object.values(LEVELS).map((l) => `<option value="${l.code}" ${l.code === item.level ? 'selected' : ''}>${l.label}</option>`).join('')}
+                    </select>
+                  </td>
+                </tr>
+              `;
+            }).join('')}
+          </tbody>
+        </table>
+      </div>
+    `;
+
+    // Bind sự kiện cho khung Copy sang ChatGPT / Gemini Web
+    if ($('btnCopyUwAiPrompt')) {
+      $('btnCopyUwAiPrompt').addEventListener('click', () => {
+        navigator.clipboard?.writeText(promptForExternalAi)
+          .then(() => showToast(`Đã copy lệnh + ${classifiedItems.length} câu hỏi! Hãy dán vào ChatGPT / Gemini Web rồi dán kết quả về Bước 2.`, 'success'))
+          .catch(() => {
+            $('uwPromptRawBox').classList.remove('hidden');
+            $('uwPromptRawBox').select();
+            showToast('Hãy bấm Ctrl+C trong khung lệnh vừa mở để sao chép!', 'info');
+          });
+      });
+    }
+    if ($('btnToggleUwPromptText')) {
+      $('btnToggleUwPromptText').addEventListener('click', () => {
+        $('uwPromptRawBox').classList.toggle('hidden');
+      });
+    }
+    if ($('btnApplyExternalAiResult')) {
+      $('btnApplyExternalAiResult').addEventListener('click', () => {
+        const rawPaste = $('uwExternalAiPaste').value.trim();
+        if (!rawPaste) return showToast('Vui lòng dán kết quả phân loại từ ChatGPT / Gemini Web trước!', 'error');
+        const res = parseExternalAiClassifyResult(rawPaste, classifiedItems, gradeStds);
+        if (res.updatedCount === 0) {
+          return showToast('Không nhận diện được dòng nào đúng mẫu "Câu 1 | YCCĐ: 0 | Mức độ: NB". Thầy kiểm tra lại nội dung vừa dán!', 'error');
+        }
+        classifiedItems = res.items;
+        renderWordPreviewTable(
+          grade,
+          gradeStds,
+          `<strong>✅ Đã áp dụng kết quả phân loại từ ChatGPT / Gemini Web cho ${res.updatedCount}/${classifiedItems.length} câu hỏi!</strong> Kiểm tra lại rồi bấm <strong>"Xác nhận nạp"</strong>:`,
+          true
+        );
+        showToast(`Đã cập nhật Mức độ & Yêu cầu cần đạt cho ${res.updatedCount} câu hỏi!`, 'success');
+      });
+    }
+
+    // Cập nhật nhãn Đơn vị kiến thức / YCCĐ và Badge Mức độ khi giáo viên đổi dropdown
+    document.querySelectorAll('.uw-std-sel').forEach((sel) => {
+      sel.addEventListener('change', (e) => {
+        const idx = Number(e.target.dataset.idx);
+        const st = gradeStds.find((s) => s.id === e.target.value);
+        if (classifiedItems[idx] && st) {
+          classifiedItems[idx].standardId = st.id;
+          classifiedItems[idx].suggestedUnit = st.unit;
+          classifiedItems[idx].suggestedReq = st.requirement;
+        }
+        const lbl = $(`uwUnitLabel_${idx}`);
+        if (lbl && st) {
+          lbl.innerHTML = `
+            ${st.lessonTitle ? `<div><span class="badge badge-tn">📘 ${escapeHtml(st.lessonTitle)}</span></div>` : ''}
+            <div style="font-weight:700;margin-top:2px;">📌 Đơn vị: <span style="color:var(--primary);">${escapeHtml(st.unit)}</span></div>
+            <div style="font-size:11.5px;color:#334155;margin-top:2px;">🎯 ${escapeHtml(st.requirement)}</div>
+          `;
+        }
+      });
+    });
+
+    document.querySelectorAll('.uw-lvl-sel').forEach((sel) => {
+      sel.addEventListener('change', (e) => {
+        const idx = Number(e.target.dataset.idx);
+        if (classifiedItems[idx]) classifiedItems[idx].level = e.target.value;
+        const lInfo = LEVELS[e.target.value] || LEVELS.NB;
+        const bWrap = $(`uwLvlBadge_${idx}`);
+        if (bWrap) bWrap.innerHTML = `<span class="badge ${lInfo.badgeClass}">Đã chọn: ${lInfo.short}</span>`;
+      });
+    });
+
+    $('btnConfirmUwImport').disabled = false;
+  };
+
   const processWordFile = async () => {
     const file = $('uwFileInput').files[0];
     if (!file) return showToast('Vui lòng chọn file Word (.docx) hoặc .txt trước!', 'error');
@@ -1905,13 +2286,13 @@ d) Thông tin không có ích gì cho việc ra quyết định.
       return showToast(`Chưa có Yêu cầu cần đạt nào cho ${sub.name} Lớp ${grade}. Hãy thêm Yêu cầu cần đạt trước!`, 'error');
     }
 
-    const mode = document.querySelector('input[name="uwMode"]:checked')?.value || 'ai';
+    const mode = document.querySelector('input[name="uwMode"]:checked')?.value || 'copy_ai';
     const area = $('uwPreviewArea');
     const btn = $('btnParseAndClassifyWord');
     btn.disabled = true;
     btn.textContent = mode === 'ai' ? '⏳ AI đang phân tích câu hỏi & gợi ý Yêu cầu cần đạt, Mức độ...' : '⏳ Đang đọc file Word...';
     $('btnConfirmUwImport').disabled = true;
-    area.innerHTML = '<div class="alert alert-info">🤖 Đang đọc file Word và nhận dạng Đơn vị kiến thức / Yêu cầu cần đạt &amp; Mức độ cho từng câu hỏi...</div>';
+    area.innerHTML = '<div class="alert alert-info">⏳ Đang đọc file Word và nhận dạng danh sách câu hỏi...</div>';
 
     try {
       const rawText = await extractTextFromWordFile(file);
@@ -1922,7 +2303,18 @@ d) Thông tin không có ích gì cho việc ra quyết định.
       }
 
       let modeBanner = '';
-      if (mode === 'manual') {
+      if (mode === 'copy_ai') {
+        const defStd = gradeStds[0];
+        classifiedItems = parsed.map((q) => ({
+          ...q,
+          standardId: defStd.id,
+          suggestedUnit: defStd.unit,
+          suggestedReq: defStd.requirement,
+          level: 'NB',
+          aiReason: '📋 Chờ copy sang ChatGPT / Gemini Web để chấm Mức độ & YCCĐ (hoặc chỉnh tay bên dưới)'
+        }));
+        modeBanner = '<strong>Bước 1:</strong> Bấm <em>"📋 Copy lệnh + câu hỏi"</em> dán vào ChatGPT / Gemini Web → <strong>Bước 2:</strong> Dán kết quả AI trả lời vào ô bên dưới để cập nhật tự động Mức độ &amp; YCCĐ!';
+      } else if (mode === 'manual') {
         const chosenStdId = $('uwManualStd').value || gradeStds[0].id;
         const chosenStd = gradeStds.find((s) => s.id === chosenStdId) || gradeStds[0];
         const chosenLvl = $('uwManualLevel').value || 'NB';
@@ -1943,85 +2335,15 @@ d) Thông tin không có ích gì cho việc ra quyết định.
           grade
         });
         classifiedItems = aiRes.items;
-        modeBanner = `<strong>🤖 ${escapeHtml(aiRes.providerName || 'AI')} đã tự động gợi ý Đơn vị kiến thức, Yêu cầu cần đạt &amp; Mức độ nhận thức cho từng câu hỏi!</strong> Kiểm tra hoặc điều chỉnh lại nếu muốn rồi bấm <strong>"Xác nhận nạp"</strong>:`;
+        modeBanner = `<strong>🤖 ${escapeHtml(aiRes.providerName || 'AI')} đã tự động gợi ý Đơn vị kiến thức, Yêu cầu cần đạt &amp; Mức độ nhận thức cho từng câu hỏi!</strong> Kiểm tra hoặc dùng khung Copy sang AI Web nếu muốn đối chiếu thêm:`;
       }
 
-      area.innerHTML = `
-        <div class="alert alert-success">
-          Đã nhận dạng thành công <strong>${classifiedItems.length}</strong> câu hỏi! ${modeBanner}
-        </div>
-        <div class="table-wrap" style="max-height:360px;overflow-y:auto;">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th style="width:34px;">Nạp</th>
-                <th style="width:40%;">Câu hỏi, Đáp án &amp; Giải thích của AI</th>
-                <th style="width:36%;">🤖 AI gợi ý Đơn vị kiến thức / Yêu cầu cần đạt</th>
-                <th style="width:155px;">🤖 AI gợi ý Mức độ</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${classifiedItems.map((item, idx) => {
-                const matchedStd = gradeStds.find((s) => s.id === item.standardId) || gradeStds[0];
-                const lvlInfo = LEVELS[item.level] || LEVELS.NB;
-                return `
-                  <tr>
-                    <td style="text-align:center;"><input type="checkbox" class="chk-uw-item" data-idx="${idx}" checked /></td>
-                    <td>
-                      <span class="badge ${QUESTION_TYPES[item.type]?.badgeClass || 'badge-tn'}">${QUESTION_TYPES[item.type]?.short || item.type}</span>
-                      <strong>Câu ${idx + 1}:</strong> ${escapeHtml(item.content)}
-                      <div style="font-size:12px;color:#047857;margin-top:3px;"><strong>Đáp án:</strong> ${escapeHtml(item.correctAnswer)}</div>
-                      ${item.aiReason ? `<div style="font-size:11.5px;color:#4f46e5;background:#eef2ff;padding:4px 8px;border-radius:6px;margin-top:5px;">${escapeHtml(item.aiReason)}</div>` : ''}
-                    </td>
-                    <td>
-                      <div id="uwUnitLabel_${idx}" style="font-size:12px;font-weight:700;color:#0f172a;margin-bottom:4px;">
-                        📌 Đơn vị: <span style="color:var(--primary);">${escapeHtml(matchedStd?.unit || '')}</span>
-                      </div>
-                      <select class="form-control uw-std-sel" data-idx="${idx}" style="font-size:12px;padding:6px;">
-                        ${gradeStds.map((s) => `<option value="${s.id}" ${s.id === item.standardId ? 'selected' : ''}>[${escapeHtml(s.unit)}] ${escapeHtml(s.requirement.slice(0, 78))}</option>`).join('')}
-                      </select>
-                    </td>
-                    <td>
-                      <div id="uwLvlBadge_${idx}" style="margin-bottom:4px;">
-                        <span class="badge ${lvlInfo.badgeClass}">Gợi ý: ${lvlInfo.short}</span>
-                      </div>
-                      <select class="form-control uw-lvl-sel" data-idx="${idx}" style="font-size:12px;padding:6px;">
-                        ${Object.values(LEVELS).map((l) => `<option value="${l.code}" ${l.code === item.level ? 'selected' : ''}>${l.label}</option>`).join('')}
-                      </select>
-                    </td>
-                  </tr>
-                `;
-              }).join('')}
-            </tbody>
-          </table>
-        </div>
-      `;
-
-      // Cập nhật nhãn Đơn vị kiến thức và Badge Mức độ khi giáo viên đổi dropdown
-      document.querySelectorAll('.uw-std-sel').forEach((sel) => {
-        sel.addEventListener('change', (e) => {
-          const idx = e.target.dataset.idx;
-          const st = gradeStds.find((s) => s.id === e.target.value);
-          const lbl = $(`uwUnitLabel_${idx}`);
-          if (lbl && st) lbl.innerHTML = `📌 Đơn vị: <span style="color:var(--primary);">${escapeHtml(st.unit)}</span>`;
-        });
-      });
-
-      document.querySelectorAll('.uw-lvl-sel').forEach((sel) => {
-        sel.addEventListener('change', (e) => {
-          const idx = e.target.dataset.idx;
-          const lInfo = LEVELS[e.target.value] || LEVELS.NB;
-          const bWrap = $(`uwLvlBadge_${idx}`);
-          if (bWrap) bWrap.innerHTML = `<span class="badge ${lInfo.badgeClass}">Đã chọn: ${lInfo.short}</span>`;
-        });
-      });
-
-      $('btnConfirmUwImport').disabled = false;
+      renderWordPreviewTable(grade, gradeStds, modeBanner, true);
     } catch (err) {
       area.innerHTML = `<div class="alert alert-danger">Lỗi xử lý file Word: ${escapeHtml(err.message)}</div>`;
     } finally {
       btn.disabled = false;
-      btn.textContent = '🚀 Đọc file & AI gợi ý lại';
+      btn.textContent = '🚀 Đọc lại file Word';
     }
   };
 
@@ -2382,7 +2704,7 @@ function openAiGeneratorModal() {
           <label>Loại câu hỏi</label>
           <select id="aiType" class="form-control">
             <option value="TNKQ" ${defaultType === 'TNKQ' ? 'selected' : ''}>Trắc nghiệm (A, B, C, D)</option>
-            <option value="TNDS" ${defaultType === 'TNDS' ? 'selected' : ''}>Trắc nghiệm Đúng / Sai (4 ý)</option>
+            <option value="TNDS" ${defaultType === 'TNDS' ? 'selected' : ''}>Trắc nghiệm Đúng / Sai (Đ/S)</option>
             <option value="TL" ${defaultType === 'TL' ? 'selected' : ''}>Tự luận (TL)</option>
           </select>
         </div>
@@ -2490,20 +2812,12 @@ function openAiGeneratorModal() {
                 </select>
               </div>
             ` : q.type === 'TNDS' ? `
-              <div style="display:flex;flex-direction:column;gap:4px;margin-bottom:6px;">
-                ${['a', 'b', 'c', 'd'].map((ltr, oi) => {
-                  const ansArr = String(q.correctAnswer || 'Đ,Đ,S,S').split(',');
-                  return `
-                    <div class="ds-row" style="margin-bottom:0;">
-                      <strong>${ltr})</strong>
-                      <input class="form-control ai-edit-opt" data-idx="${idx}" data-oi="${oi}" style="font-size:12.5px;padding:5px 8px;" value="${escapeHtml(q.options?.[oi] || '')}" />
-                      <select class="form-control ai-edit-dsans" data-idx="${idx}" data-oi="${oi}" style="font-size:12px;padding:4px;">
-                        <option value="Đ" ${ansArr[oi] !== 'S' ? 'selected' : ''}>Đúng</option>
-                        <option value="S" ${ansArr[oi] === 'S' ? 'selected' : ''}>Sai</option>
-                      </select>
-                    </div>
-                  `;
-                }).join('')}
+              <div style="display:flex;gap:10px;align-items:center;">
+                <label style="font-size:12px;font-weight:600;">Đáp án Đúng/Sai:</label>
+                <select class="form-control ai-edit-ans" data-idx="${idx}" style="width:130px;padding:4px 8px;font-size:12.5px;">
+                  <option value="Đ" ${!/^s/i.test(String(q.correctAnswer || 'Đ').trim()) ? 'selected' : ''}>Đúng (Đ)</option>
+                  <option value="S" ${/^s/i.test(String(q.correctAnswer || '').trim()) ? 'selected' : ''}>Sai (S)</option>
+                </select>
               </div>
             ` : `
               <div>
@@ -2639,14 +2953,9 @@ function openAiGeneratorModal() {
         const ansEl = document.querySelector(`.ai-edit-ans[data-idx="${idx}"]`);
         if (ansEl) base.correctAnswer = ansEl.value;
       } else if (base.type === 'TNDS') {
-        base.options = [0, 1, 2, 3].map((oi) => {
-          const el = document.querySelector(`.ai-edit-opt[data-idx="${idx}"][data-oi="${oi}"]`);
-          return el ? el.value.trim() : (base.options?.[oi] || '');
-        });
-        base.correctAnswer = [0, 1, 2, 3].map((oi) => {
-          const el = document.querySelector(`.ai-edit-dsans[data-idx="${idx}"][data-oi="${oi}"]`);
-          return el ? el.value : 'Đ';
-        }).join(',');
+        base.options = [];
+        const ansEl = document.querySelector(`.ai-edit-ans[data-idx="${idx}"]`);
+        base.correctAnswer = ansEl && ansEl.value === 'S' ? 'S' : 'Đ';
       } else {
         const ansEl = document.querySelector(`.ai-edit-ans[data-idx="${idx}"]`);
         if (ansEl) base.correctAnswer = ansEl.value.trim();
@@ -2668,22 +2977,119 @@ function openAiGeneratorModal() {
 /* ==================== TAB 4: TẠO ĐỀ, GỢI Ý 40-30-20-10 & CHỈNH ĐIỂM TỪNG CÂU ==================== */
 function renderExamTab() {
   const sub = currentSubject();
-  const grade = state.examMeta.grade;
-  const gradeStds = state.standards.filter((s) => s.grade === grade);
-  const gradeQs = state.questions.filter((q) => q.grade === grade);
+  if (!sub.grades.includes(String(state.examMeta.grade))) {
+    state.examMeta.grade = sub.grades[0] || '6';
+    state.selectedExamLessons = [];
+    state.examLessonsInitKey = '';
+    state.examMatrixCounts = {};
+    state.generatedExam = null;
+  }
+  const grade = String(state.examMeta.grade);
+  const gradeStds = state.standards.filter((s) => String(s.grade) === grade);
+  const gradeQs = state.questions.filter((q) => String(q.grade) === grade);
 
-  const unitMap = new Map();
-  gradeStds.forEach((s) => {
-    const key = `${s.topic}|||${s.unit}`;
-    if (!unitMap.has(key)) unitMap.set(key, { key, topic: s.topic, unit: s.unit, standards: [] });
-    unitMap.get(key).standards.push(s);
+  // Gom danh sách Tựa bài học -> Yêu cầu cần đạt (giống hệt Xuất Đề cương ôn tập)
+  const lessonSet = new Set();
+  getLessonCatalogForGrade(grade).forEach((l) => { if (l.title) lessonSet.add(l.title); });
+  gradeStds.forEach((s) => { if (s.lessonTitle || s.unit) lessonSet.add(s.lessonTitle || s.unit); });
+  gradeQs.forEach((q) => {
+    const lt = resolveQuestionLessonTitle(q, gradeStds);
+    if (lt) lessonSet.add(lt);
   });
-  const unitList = Array.from(unitMap.values());
 
-  const countAvail = (topic, unit, level, type) =>
-    gradeQs.filter((q) => q.topic === topic && q.unit === unit && q.level === level && q.type === type).length;
+  const extractLessonNum = (u) => {
+    const m = String(u || '').match(/^Bài\s+(\d+)/i);
+    return m ? Number(m[1]) : 999;
+  };
+  const allLessons = Array.from(lessonSet).sort((a, b) => extractLessonNum(a) - extractLessonNum(b));
 
-  // Tính dự kiến điểm & tỉ lệ hiện tại trên bảng ma trận để so sánh với chuẩn 40-30-20-10
+  const slots = ['NB_TN', 'NB_DS', 'NB_TL', 'TH_TN', 'TH_DS', 'TH_TL', 'VD_TN', 'VD_DS', 'VD_TL', 'VDC_TN', 'VDC_DS', 'VDC_TL'];
+  const slotToMeta = (slot) => {
+    const [lvl, tp] = slot.split('_');
+    return { level: lvl, type: tp === 'TN' ? 'TNKQ' : (tp === 'DS' ? 'TNDS' : 'TL') };
+  };
+
+  const lessonDataMap = {};
+  allLessons.forEach((lt) => {
+    const lessonStds = gradeStds.filter((s) => (s.lessonTitle || s.unit) === lt);
+    const lessonQs = gradeQs.filter((q) => resolveQuestionLessonTitle(q, gradeStds) === lt);
+    const usedQIds = new Set();
+
+    const stdEntries = lessonStds.map((s) => {
+      const matchedQs = lessonQs.filter((q) => {
+        if (usedQIds.has(q.id)) return false;
+        const byId = String(q.standardId || '').trim() === String(s.id).trim();
+        const byReq = String(q.requirement || '').trim().toLowerCase() === String(s.requirement || '').trim().toLowerCase();
+        return byId || byReq;
+      });
+      matchedQs.forEach((q) => usedQIds.add(q.id));
+
+      const availBySlot = {};
+      slots.forEach((sl) => {
+        const { level, type } = slotToMeta(sl);
+        availBySlot[sl] = matchedQs.filter((q) => q.level === level && q.type === type).length;
+      });
+
+      return {
+        key: s.id,
+        standardId: s.id,
+        topic: s.topic,
+        unit: s.unit,
+        lessonTitle: lt,
+        requirement: s.requirement,
+        standards: [s],
+        availBySlot,
+        totalAvail: matchedQs.length
+      };
+    });
+
+    // Câu hỏi thuộc tựa bài này nhưng chưa khớp standardId cụ thể
+    const orphanQs = lessonQs.filter((q) => !usedQIds.has(q.id));
+    if (orphanQs.length > 0) {
+      const availBySlot = {};
+      slots.forEach((sl) => {
+        const { level, type } = slotToMeta(sl);
+        availBySlot[sl] = orphanQs.filter((q) => q.level === level && q.type === type).length;
+      });
+      stdEntries.push({
+        key: `__other__${lt}`,
+        isOrphan: true,
+        allowedIds: orphanQs.map((q) => q.id),
+        topic: orphanQs[0].topic || lt,
+        unit: orphanQs[0].unit || lt,
+        lessonTitle: lt,
+        requirement: 'Các câu hỏi khác thuộc bài học này',
+        standards: [],
+        availBySlot,
+        totalAvail: orphanQs.length
+      });
+    }
+
+    const totalAvailBySlot = {};
+    slots.forEach((sl) => {
+      totalAvailBySlot[sl] = stdEntries.reduce((sum, e) => sum + (e.availBySlot[sl] || 0), 0);
+    });
+    const totalAvail = stdEntries.reduce((sum, e) => sum + e.totalAvail, 0);
+
+    lessonDataMap[lt] = { stdEntries, totalAvailBySlot, totalAvail };
+  });
+
+  // Chỉ tự động chọn mặc định lần đầu vào hoặc khi đổi môn/lớp (không bao giờ tự chọn lại sau khi bấm "Bỏ chọn tất cả")
+  const initKey = `${state.currentSubjectId}_${grade}`;
+  if (state.examLessonsInitKey !== initKey) {
+    state.selectedExamLessons = allLessons.filter((lt) => lessonDataMap[lt].totalAvail > 0);
+    if (state.selectedExamLessons.length === 0) state.selectedExamLessons = [...allLessons];
+    state.examLessonsInitKey = initKey;
+  }
+
+  const chosenLessonSet = new Set(state.selectedExamLessons);
+  const activeStdRows = [];
+  allLessons.forEach((lt) => {
+    if (!chosenLessonSet.has(lt)) return;
+    lessonDataMap[lt].stdEntries.forEach((entry) => activeStdRows.push(entry));
+  });
+
+  // Tính dự kiến điểm & tỉ lệ hiện tại trên bảng ma trận (chỉ tính các bài đang được chọn)
   const est = { NB: 0, TH: 0, VD: 0, VDC: 0 };
   const tnPt = Number(state.examMeta.tnPoint) || 0;
   const dsPt = Number(state.examMeta.dsPoint) || 0;
@@ -2699,7 +3105,7 @@ function renderExamTab() {
   const cfgTotal = round2(cfgTnSub + cfgDsSub + cfgTlSub);
   const isCfgTotalTen = Math.abs(cfgTotal - 10) < 0.001;
 
-  unitList.forEach((u) => {
+  activeStdRows.forEach((u) => {
     const c = state.examMatrixCounts[u.key] || {};
     ['NB', 'TH', 'VD', 'VDC'].forEach((lvl) => {
       est[lvl] = round2(
@@ -2714,32 +3120,65 @@ function renderExamTab() {
   const isEstTotalTen = Math.abs(estTotal - 10) < 0.001;
   const estPct = (val) => (estTotal > 0 ? Math.round((val / estTotal) * 100) : 0);
 
-  const slots = ['NB_TN', 'NB_DS', 'NB_TL', 'TH_TN', 'TH_DS', 'TH_TL', 'VD_TN', 'VD_DS', 'VD_TL', 'VDC_TN', 'VDC_DS', 'VDC_TL'];
+  const matrixRowsHtml = allLessons.length === 0
+    ? `<tr><td colspan="14" style="text-align:center;color:var(--text-muted);padding:18px;">Chưa có dữ liệu Tựa bài học / Yêu cầu cần đạt cho lớp ${escapeHtml(grade)}.</td></tr>`
+    : allLessons.map((lt, lIdx) => {
+      const data = lessonDataMap[lt];
+      const isChecked = chosenLessonSet.has(lt);
 
-  const matrixRowsHtml = unitList.map((u, idx) => {
-    const saved = state.examMatrixCounts[u.key] || {};
-    const inputsHtml = slots.map((slot) => {
-      const [lvl, tp] = slot.split('_');
-      const realType = tp === 'TN' ? 'TNKQ' : (tp === 'DS' ? 'TNDS' : 'TL');
-      const avail = countAvail(u.topic, u.unit, lvl, realType);
-      return `
-        <td style="text-align:center;padding:6px 4px;">
-          <input type="number" min="0" max="${Math.max(avail, 20)}" class="matrix-input" style="width:46px;"
-                 data-key="${escapeHtml(u.key)}" data-slot="${slot}" value="${saved[slot] || 0}" />
-          <span class="matrix-avail" style="${avail > 0 ? 'color:#047857;font-weight:600;' : ''}">${avail}</span>
-        </td>
+      const lessonSlotCells = slots.map((slot) => {
+        const chosenCnt = isChecked
+          ? data.stdEntries.reduce((sum, e) => sum + (Number(state.examMatrixCounts[e.key]?.[slot]) || 0), 0)
+          : 0;
+        const availCnt = data.totalAvailBySlot[slot] || 0;
+        return `
+          <td style="text-align:center;font-size:11.5px;padding:6px 3px;color:${chosenCnt > 0 ? '#1d4ed8' : (availCnt > 0 ? '#334155' : '#94a3b8')};font-weight:${chosenCnt > 0 ? '700' : '500'};">
+            ${chosenCnt}/${availCnt}
+          </td>
+        `;
+      }).join('');
+
+      const headerRow = `
+        <tr style="background:${isChecked ? '#eef2ff' : '#f8fafc'};">
+          <td style="text-align:center;">
+            <input type="checkbox" class="chk-ex-lesson" data-idx="${lIdx}" value="${escapeHtml(lt)}" ${isChecked ? 'checked' : ''} />
+          </td>
+          <td style="font-size:12.5px;">
+            <strong style="color:var(--primary);">📘 ${escapeHtml(lt)}</strong>
+            <span style="font-size:11px;color:var(--text-muted);margin-left:4px;">(${data.stdEntries.length} YCCĐ • ${data.totalAvail} câu)</span>
+          </td>
+          ${lessonSlotCells}
+        </tr>
       `;
-    }).join('');
 
-    return `
-      <tr>
-        <td style="text-align:center;">${idx + 1}</td>
-        <td style="font-size:12px;"><strong>${escapeHtml(u.topic)}</strong></td>
-        <td style="font-size:12.5px;"><strong>${escapeHtml(u.unit)}</strong></td>
-        ${inputsHtml}
-      </tr>
-    `;
-  }).join('');
+      const stdRows = isChecked ? data.stdEntries.map((entry) => {
+        const saved = state.examMatrixCounts[entry.key] || {};
+        const inputsHtml = slots.map((slot) => {
+          const avail = entry.availBySlot[slot] || 0;
+          return `
+            <td style="text-align:center;padding:5px 3px;">
+              <input type="number" min="0" max="${Math.max(avail, 20)}" class="matrix-input" style="width:44px;"
+                     data-key="${escapeHtml(entry.key)}" data-slot="${slot}" value="${saved[slot] || 0}" />
+              <span class="matrix-avail" style="${avail > 0 ? 'color:#047857;font-weight:600;' : ''}">${avail}</span>
+            </td>
+          `;
+        }).join('');
+
+        return `
+          <tr style="background:#fff;">
+            <td></td>
+            <td style="padding-left:18px;font-size:12px;line-height:1.4;">
+              <span style="color:#64748b;">↳</span>
+              <span class="badge badge-grade" style="font-size:10px;padding:1px 5px;margin-right:4px;">${escapeHtml(entry.unit)}</span>
+              <strong>${escapeHtml(entry.requirement)}</strong>
+            </td>
+            ${inputsHtml}
+          </tr>
+        `;
+      }).join('') : '';
+
+      return headerRow + stdRows;
+    }).join('');
 
   let previewSectionHtml = '';
   if (state.generatedExam) {
@@ -2762,7 +3201,7 @@ function renderExamTab() {
       currentPreviewHtml = `
         <div class="alert alert-info" style="font-family:inherit;">
           Nhập trực tiếp <strong>Điểm cho từng câu hỏi</strong> dưới đây sao cho <strong>Tổng điểm = 10.0 điểm</strong>. Hệ thống sẽ tự động cập nhật lại Khung Ma trận, Bảng Đặc tả, Đề kiểm tra và Đáp án!
-          (Với câu <strong>Trắc nghiệm Đúng/Sai</strong>: mặc định 1.0 điểm — đúng 1 ý: 0.25đ, 2 ý: 0.5đ, 3 ý: 0.75đ, 4 ý: 1.0đ).
+          (Với câu <strong>Trắc nghiệm Đúng/Sai</strong>: mỗi ý là 1 câu độc lập, mặc định 0.25 điểm/câu).
         </div>
         <table class="data-table" style="font-family:'Be Vietnam Pro',sans-serif;">
           <thead>
@@ -2826,7 +3265,7 @@ function renderExamTab() {
       <div class="card-header">
         <h3 class="card-title">1. Thông tin chung &amp; Cấu trúc số lượng – điểm (Tổng bắt buộc = 10 điểm)</h3>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
-          <button class="btn btn-outline btn-sm" id="btnClearMatrix">Xoá trắng bảng ma trận</button>
+          <button class="btn btn-outline btn-sm" id="btnClearMatrix">Xoá trắng số lượng ma trận</button>
         </div>
       </div>
 
@@ -2842,7 +3281,7 @@ function renderExamTab() {
         <div class="form-group" style="margin-bottom:0;">
           <label>Khối lớp</label>
           <select id="exGrade" class="form-control">
-            ${sub.grades.map((g) => `<option value="${g}" ${grade === g ? 'selected' : ''}>${escapeHtml(sub.name)} Lớp ${g}</option>`).join('')}
+            ${sub.grades.map((g) => `<option value="${g}" ${grade === String(g) ? 'selected' : ''}>${escapeHtml(sub.name)} Lớp ${g}</option>`).join('')}
           </select>
         </div>
         <div class="form-group" style="margin-bottom:0;">
@@ -2871,7 +3310,7 @@ function renderExamTab() {
             <div style="font-weight:700;color:#0f766e;margin-bottom:6px;">Đúng / Sai (TNDS) = ${cfgDsSub}đ</div>
             <div style="display:flex;gap:8px;">
               <div style="flex:1;"><label style="font-size:11.5px;">Số câu Đ/S</label><input type="number" min="0" id="exTargetDs" class="form-control" value="${targetDs}" /></div>
-              <div style="flex:1;"><label style="font-size:11.5px;">Điểm / câu</label><input type="number" step="0.25" min="0" id="exDsPoint" class="form-control" value="${dsPt}" /></div>
+              <div style="flex:1;"><label style="font-size:11.5px;">Điểm / câu</label><input type="number" step="0.05" min="0" id="exDsPoint" class="form-control" value="${dsPt}" /></div>
             </div>
           </div>
           <div style="background:#fff;border:1px solid var(--border);border-radius:8px;padding:10px;">
@@ -2883,7 +3322,7 @@ function renderExamTab() {
           </div>
         </div>
         <div style="margin-top:10px;display:flex;justify-content:flex-end;">
-          <button class="btn btn-ai btn-sm" id="btnSuggest40302010">🎯 Phân bổ tự động số câu trên vào bảng ma trận (ưu tiên 40-30-20-10)</button>
+          <button class="btn btn-ai btn-sm" id="btnSuggest40302010">🎯 Phân bổ tự động số câu trên vào các YCCĐ đã chọn (ưu tiên 40-30-20-10)</button>
         </div>
       </div>
 
@@ -2911,13 +3350,23 @@ function renderExamTab() {
         </div>
       </div>
 
-      <div class="table-wrap" style="margin-bottom:14px;">
+      <!-- THANH CHỌN TỰA BÀI & YÊU CẦU CẦN ĐẠT (GIỐNG XUẤT ĐỀ CƯƠNG ÔN TẬP) -->
+      <div style="margin-bottom:8px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+        <strong>Chọn Tựa bài &amp; Tuỳ chỉnh số câu hỏi theo từng Yêu cầu cần đạt (${state.selectedExamLessons.length}/${allLessons.length} tựa bài):</strong>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button type="button" class="btn btn-outline btn-sm" id="btnExamSelectWithQ">Chọn các bài có câu hỏi</button>
+          <button type="button" class="btn btn-outline btn-sm" id="btnExamSelectGk1">⚡ Giữa kì 1 (Bài 1 → Bài 5)</button>
+          <button type="button" class="btn btn-outline btn-sm" id="btnExamSelectAll">Chọn tất cả</button>
+          <button type="button" class="btn btn-outline btn-sm" id="btnExamClearAll">Bỏ chọn tất cả</button>
+        </div>
+      </div>
+
+      <div class="table-wrap" style="margin-bottom:14px;max-height:480px;overflow-y:auto;">
         <table class="data-table">
           <thead>
             <tr>
-              <th rowspan="2" style="width:32px;">TT</th>
-              <th rowspan="2" style="width:15%;">Chủ đề</th>
-              <th rowspan="2" style="width:17%;">Đơn vị kiến thức</th>
+              <th rowspan="2" style="width:42px;text-align:center;">Chọn</th>
+              <th rowspan="2" style="min-width:260px;">Tựa bài học / Yêu cầu cần đạt</th>
               <th colspan="3" style="text-align:center;background:#e0f2fe;">Nhận biết (40%)</th>
               <th colspan="3" style="text-align:center;background:#ecfdf5;">Thông hiểu (30%)</th>
               <th colspan="3" style="text-align:center;background:#fef3c7;">Vận dụng (20%)</th>
@@ -2955,6 +3404,42 @@ function renderExamTab() {
   $('exTlPoint').addEventListener('change', (e) => { state.examMeta.tlPoint = Math.max(0, Number(e.target.value) || 0); renderExamTab(); });
   $('exGrade').addEventListener('change', (e) => {
     state.examMeta.grade = e.target.value;
+    state.selectedExamLessons = [];
+    state.examLessonsInitKey = '';
+    state.examMatrixCounts = {};
+    state.generatedExam = null;
+    renderExamTab();
+  });
+
+  document.querySelectorAll('.chk-ex-lesson').forEach((chk) => {
+    chk.addEventListener('change', () => {
+      state.selectedExamLessons = Array.from(document.querySelectorAll('.chk-ex-lesson:checked')).map((el) => el.value);
+      state.examLessonsInitKey = initKey;
+      renderExamTab();
+    });
+  });
+
+  $('btnExamSelectWithQ').addEventListener('click', () => {
+    state.selectedExamLessons = allLessons.filter((lt) => lessonDataMap[lt].totalAvail > 0);
+    state.examLessonsInitKey = initKey;
+    renderExamTab();
+  });
+
+  $('btnExamSelectGk1').addEventListener('click', () => {
+    state.selectedExamLessons = allLessons.filter((lt) => extractLessonNum(lt) <= 5);
+    state.examLessonsInitKey = initKey;
+    renderExamTab();
+  });
+
+  $('btnExamSelectAll').addEventListener('click', () => {
+    state.selectedExamLessons = [...allLessons];
+    state.examLessonsInitKey = initKey;
+    renderExamTab();
+  });
+
+  $('btnExamClearAll').addEventListener('click', () => {
+    state.selectedExamLessons = [];
+    state.examLessonsInitKey = initKey;
     state.examMatrixCounts = {};
     state.generatedExam = null;
     renderExamTab();
@@ -2977,12 +3462,16 @@ function renderExamTab() {
   });
 
   $('btnSuggest40302010').addEventListener('click', () => {
+    if (activeStdRows.length === 0) {
+      showToast('Chưa chọn Tựa bài học nào! Vui lòng tích chọn ít nhất 1 bài trước khi phân bổ ma trận.', 'error');
+      return;
+    }
     if (!isCfgTotalTen) {
       showToast(`Tổng điểm cấu trúc đang là ${cfgTotal} điểm (bắt buộc phải bằng 10.0 điểm)! Vui lòng điều chỉnh số câu hoặc điểm mỗi câu.`, 'error');
       return;
     }
     state.examMatrixCounts = suggestMatrix40302010({
-      unitList,
+      unitList: activeStdRows,
       gradeQuestions: gradeQs,
       tnPoint: state.examMeta.tnPoint,
       dsPoint: state.examMeta.dsPoint,
@@ -2991,10 +3480,10 @@ function renderExamTab() {
       targetDsCount: state.examMeta.targetDsCount,
       targetTlCount: state.examMeta.targetTlCount
     });
-    runExamGeneration(unitList);
+    runExamGeneration(activeStdRows);
   });
 
-  $('btnGenerateExam').addEventListener('click', () => runExamGeneration(unitList));
+  $('btnGenerateExam').addEventListener('click', () => runExamGeneration(activeStdRows));
 
   if (state.generatedExam) {
     const requireTotalTen = () => {
@@ -3027,7 +3516,7 @@ function renderExamTab() {
       });
     });
 
-    $('btnRegenExam').addEventListener('click', () => runExamGeneration(unitList));
+    $('btnRegenExam').addEventListener('click', () => runExamGeneration(activeStdRows));
     $('btnPrintExam').addEventListener('click', () => {
       if (!requireTotalTen()) return;
       window.print();
@@ -3061,12 +3550,17 @@ function renderExamTab() {
   }
 }
 
-function runExamGeneration(unitList) {
+function runExamGeneration(stdRows) {
   const sub = currentSubject();
-  const unitRows = unitList.map((u) => ({
+  const unitRows = stdRows.map((u) => ({
     topic: u.topic,
     unit: u.unit,
-    standardIds: u.standards.map((s) => s.id),
+    lessonTitle: u.lessonTitle,
+    standardId: u.standardId,
+    requirement: u.requirement,
+    isOrphan: u.isOrphan,
+    allowedIds: u.allowedIds,
+    standardIds: (u.standards || []).map((s) => s.id),
     counts: state.examMatrixCounts[u.key] || {}
   }));
 
@@ -3078,7 +3572,7 @@ function runExamGeneration(unitList) {
   });
 
   if (exam.selectedTN.length === 0 && exam.selectedDS.length === 0 && exam.selectedTL.length === 0) {
-    showToast('Vui lòng nhập số lượng câu hỏi hoặc bấm "Tự động gợi ý ma trận chuẩn 40-30-20-10"!', 'error');
+    showToast('Vui lòng chọn Tựa bài học, nhập số lượng câu hỏi theo YCCĐ hoặc bấm "Phân bổ tự động"!', 'error');
     return;
   }
 
@@ -3104,6 +3598,7 @@ function renderStudyGuideTab() {
     sg.grade = sub.grades.includes('9') ? '9' : (sub.grades[0] || '6');
     sg.guideTitle = `ĐỀ CƯƠNG ${sub.name.toUpperCase()} ${sg.grade} (GIỮA KÌ 1)`;
     sg.selectedUnits = [];
+    sg.initializedGrade = '';
     sg.lessonCounts = {};
     sg.stdCounts = {};
   }
@@ -3208,13 +3703,15 @@ function renderStudyGuideTab() {
     };
   });
 
-  // Mặc định chọn tất cả Tựa bài học đang có câu hỏi khi mới vào
-  if (!Array.isArray(sg.selectedUnits) || sg.selectedUnits.length === 0) {
+  // Chỉ mặc định chọn các Tựa bài học đang có câu hỏi khi mới vào lần đầu hoặc khi đổi môn/lớp
+  const sgInitKey = `${state.currentSubjectId}_${sg.grade}`;
+  if (sg.initializedGrade !== sgInitKey) {
     sg.selectedUnits = allLessons.filter((lt) => {
       const d = lessonDataMap[lt];
       return d.totalAvailTn + d.totalAvailDs + d.totalAvailTl > 0;
     });
     if (sg.selectedUnits.length === 0) sg.selectedUnits = [...allLessons];
+    sg.initializedGrade = sgInitKey;
   }
 
   const chosenSet = new Set(sg.selectedUnits);
@@ -3509,6 +4006,7 @@ function renderStudyGuideTab() {
     sg.grade = e.target.value;
     sg.guideTitle = `ĐỀ CƯƠNG ${sub.name.toUpperCase()} ${sg.grade} (GIỮA KÌ 1)`;
     sg.selectedUnits = [];
+    sg.initializedGrade = '';
     sg.stdCounts = {};
     renderStudyGuideTab();
   });
@@ -3516,6 +4014,7 @@ function renderStudyGuideTab() {
   document.querySelectorAll('.chk-sg-unit').forEach((chk) => {
     chk.addEventListener('change', () => {
       sg.selectedUnits = Array.from(document.querySelectorAll('.chk-sg-unit:checked')).map((el) => el.value);
+      sg.initializedGrade = sgInitKey;
       renderStudyGuideTab();
     });
   });
@@ -3555,6 +4054,7 @@ function renderStudyGuideTab() {
 
   $('btnSgClearAll').addEventListener('click', () => {
     sg.selectedUnits = [];
+    sg.initializedGrade = sgInitKey;
     renderStudyGuideTab();
   });
 
@@ -3710,14 +4210,37 @@ function renderAdminTab() {
       </div>
       <div class="form-group">
         <label>Google Apps Script Web App URL (kết thúc bằng <code>/exec</code>)</label>
-        <input id="cfgGasUrl" class="form-control" placeholder="https://script.google.com/macros/s/.../exec" value="${escapeHtml(cfg.gasUrl || '')}" />
+        <input id="cfgGasUrl" class="form-control" placeholder="https://script.google.com/macros/s/.../exec" value="${escapeHtml(cfg.gasUrl || cfg.lastGasUrl || '')}" />
       </div>
       <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:6px;">
-        <button class="btn btn-primary" id="btnSaveGasUrl">💾 Lưu URL Google Script</button>
-        <button class="btn btn-outline" id="btnTestGas">🔌 Kiểm tra kết nối</button>
+        ${isGasConnected()
+          ? `<button class="btn btn-danger" id="btnDisconnectGas">⛔ Ngắt kết nối Google Sheet</button>`
+          : `<button class="btn btn-primary" id="btnConnectGas">🔌 Kết nối Google Sheet</button>`
+        }
+        <button class="btn btn-outline" id="btnSaveGasUrl">💾 Lưu URL</button>
+        <button class="btn btn-outline" id="btnTestGas">🧪 Kiểm tra kết nối</button>
         <button class="btn btn-outline" id="btnCopyShareLink">🔗 Sao chép link đăng nhập cho Giáo viên</button>
+        <button class="btn btn-outline" id="btnCopyGasCode" style="border-color:#2563eb;color:#1d4ed8;font-weight:700;">📋 Copy mã Code.gs mới nhất</button>
         <button class="btn btn-success" id="btnSyncLocalToGas">☁️ Đẩy dữ liệu mẫu lên Google Sheets</button>
-        <button class="btn btn-outline" id="btnResetLocal">♻️ Khôi phục dữ liệu mẫu Local</button>
+        <button class="btn btn-outline" id="btnResetLocal" style="border-color:#f59e0b;color:#b45309;font-weight:700;">♻️ Trở về dữ liệu ban đầu (Local)</button>
+      </div>
+
+      <!-- SAO LƯU (BACKUP) & KHÔI PHỤC (RESTORE) DỮ LIỆU GOOGLE SHEET / LOCAL VỀ MÁY TÍNH -->
+      <div style="margin-top:16px;padding:14px;background:#f0fdf4;border:1px solid #bbf7d0;border-radius:10px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
+          <strong style="font-size:13.5px;color:#166534;">💾 Sao lưu (Backup) &amp; Khôi phục dữ liệu về máy tính</strong>
+          <span class="badge ${isGasConnected() ? 'badge-th' : 'badge-grade'}">
+            Nguồn hiện tại: ${isGasConnected() ? '☁️ Google Sheets' : '💻 Local (Trình duyệt)'}
+          </span>
+        </div>
+        <p style="font-size:12.5px;color:#15803d;margin-bottom:10px;">
+          Tải toàn bộ dữ liệu hiện tại (<strong>Năm học, Môn học, Tựa bài học, Yêu cầu cần đạt, Ngân hàng câu hỏi &amp; Tài khoản</strong>) thành 1 file <code>.json</code> lưu trên máy tính, và khôi phục lại bất cứ lúc nào lên <strong>Google Sheets</strong> hoặc <strong>Local</strong>.
+        </p>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
+          <button class="btn btn-primary" id="btnBackupDownload">⬇️ Backup dữ liệu về máy tính (.json)</button>
+          <button class="btn btn-outline" id="btnBackupRestore" style="border-color:#16a34a;color:#15803d;font-weight:700;">📂 Khôi phục từ file Backup (.json)</button>
+          <input type="file" id="backupFileInput" accept=".json,application/json" style="display:none;" />
+        </div>
       </div>
     </div>
 
@@ -3876,12 +4399,43 @@ function renderAdminTab() {
   });
 
   // --- Events: Cấu hình GAS & Đa cấu hình Gemini AI ---
+  if ($('btnConnectGas')) {
+    $('btnConnectGas').addEventListener('click', async () => {
+      const url = $('cfgGasUrl').value.trim();
+      if (!url.startsWith('https://script.google.com/')) {
+        return showToast('Vui lòng dán URL Google Apps Script hợp lệ (bắt đầu bằng https://script.google.com/.../exec)!', 'error');
+      }
+      const cur = getConfig();
+      cur.gasUrl = url;
+      cur.lastGasUrl = url;
+      saveConfig(cur);
+      updateConnectionPill();
+      showToast('Đã kết nối Google Sheet! Đang tải dữ liệu...', 'success');
+      await reloadData();
+    });
+  }
+
+  if ($('btnDisconnectGas')) {
+    $('btnDisconnectGas').addEventListener('click', async () => {
+      if (!confirm('Ngắt kết nối Google Sheet và chuyển sang chế độ Local (trên máy này)?')) return;
+      const cur = getConfig();
+      if (cur.gasUrl) cur.lastGasUrl = cur.gasUrl;
+      cur.gasUrl = '';
+      saveConfig(cur);
+      updateConnectionPill();
+      showToast('Đã ngắt kết nối Google Sheet — đang chạy dữ liệu Local!', 'info');
+      await reloadData();
+    });
+  }
+
   $('btnSaveGasUrl').addEventListener('click', async () => {
     const cur = getConfig();
-    cur.gasUrl = $('cfgGasUrl').value.trim();
+    const url = $('cfgGasUrl').value.trim();
+    cur.gasUrl = url;
+    if (url) cur.lastGasUrl = url;
     saveConfig(cur);
     updateConnectionPill();
-    showToast('Đã lưu URL Google Apps Script!', 'success');
+    showToast(url ? 'Đã lưu và kết nối URL Google Apps Script!' : 'Đã xóa URL (chế độ Local).', 'success');
     await reloadData();
   });
 
@@ -3893,6 +4447,18 @@ function renderAdminTab() {
     navigator.clipboard?.writeText(shareUrl)
       .then(() => showToast('Đã sao chép link đăng nhập kèm kết nối Google Sheets cho giáo viên!', 'success'))
       .catch(() => prompt('Sao chép đường link này gửi cho giáo viên:', shareUrl));
+  });
+
+  $('btnCopyGasCode').addEventListener('click', async () => {
+    try {
+      const resp = await fetch('./google-apps-script/Code.gs?v=' + Date.now());
+      if (!resp.ok) throw new Error('Không đọc được file google-apps-script/Code.gs');
+      const codeText = await resp.text();
+      await navigator.clipboard.writeText(codeText);
+      showToast('Đã copy toàn bộ mã Code.gs mới nhất! Hãy dán vào Google Apps Script → Lưu (Ctrl+S) → Triển khai → Quản lý bản triển khai → Chọn "Phiên bản mới" → Triển khai.', 'success');
+    } catch (err) {
+      showToast('Lỗi copy Code.gs: ' + err.message, 'error');
+    }
   });
 
   $('btnTestGas').addEventListener('click', async () => {
@@ -3920,12 +4486,107 @@ function renderAdminTab() {
   });
 
   $('btnResetLocal').addEventListener('click', async () => {
-    if (!confirm('Khôi phục lại toàn bộ dữ liệu mẫu Local ban đầu?')) return;
+    if (!confirm('Ngắt kết nối Google Sheet (nếu đang nối) và trở về toàn bộ dữ liệu mẫu ban đầu của Local?')) return;
+    const cur = getConfig();
+    if (cur.gasUrl) cur.lastGasUrl = cur.gasUrl;
+    cur.gasUrl = '';
+    saveConfig(cur);
     api.resetLocalDemoData();
     state.currentYear = '';
     state.currentSubjectId = '';
-    showToast('Đã khôi phục dữ liệu mẫu Local.', 'success');
+    updateConnectionPill();
+    showToast('Đã trở về toàn bộ dữ liệu ban đầu (Chế độ Local)!', 'success');
     await reloadData();
+  });
+
+  // --- Events: Backup & Khôi phục dữ liệu về máy tính ---
+  $('btnBackupDownload').addEventListener('click', async () => {
+    const btn = $('btnBackupDownload');
+    const oldText = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '⏳ Đang trích xuất toàn bộ dữ liệu...';
+    try {
+      const backup = await api.exportBackupData(state.user?.username || 'admin');
+      const now = new Date();
+      const pad = (n) => String(n).padStart(2, '0');
+      const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}`;
+      const prefix = backup.source === 'google_sheets' ? 'Backup_GoogleSheet' : 'Backup_Local';
+      const fileName = `${prefix}_NganHangCauHoi_${stamp}.json`;
+
+      const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = fileName;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+
+      const c = backup.counts;
+      showToast(
+        `Đã tải file Backup (${fileName}): ${c.schoolYears} năm học, ${c.subjects} môn, ${c.lessons} tựa bài, ${c.standards} YCCĐ, ${c.questions} câu hỏi!`,
+        'success'
+      );
+    } catch (err) {
+      showToast('Lỗi tạo file Backup: ' + err.message, 'error');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = oldText;
+    }
+  });
+
+  $('btnBackupRestore').addEventListener('click', () => {
+    $('backupFileInput').value = '';
+    $('backupFileInput').click();
+  });
+
+  $('backupFileInput').addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const btn = $('btnBackupRestore');
+    const oldText = btn.textContent;
+
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const d = parsed?.data && typeof parsed.data === 'object' ? parsed.data : parsed;
+      const yCnt = Array.isArray(d?.schoolYears) ? d.schoolYears.length : 0;
+      const subCnt = Array.isArray(d?.subjects) ? d.subjects.length : 0;
+      const lCnt = Array.isArray(d?.lessons) ? d.lessons.length : 0;
+      const stdCnt = Array.isArray(d?.standards) ? d.standards.length : 0;
+      const qCnt = Array.isArray(d?.questions) ? d.questions.length : 0;
+      const uCnt = Array.isArray(d?.users) ? d.users.length : 0;
+
+      if (subCnt === 0 && stdCnt === 0 && qCnt === 0 && lCnt === 0) {
+        return showToast('File backup không hợp lệ hoặc không có dữ liệu để khôi phục!', 'error');
+      }
+
+      const targetLabel = isGasConnected() ? 'GOOGLE SHEETS đang kết nối' : 'DỮ LIỆU LOCAL (trên trình duyệt này)';
+      const timeStr = parsed?.exportedAt ? formatDateTimeVN(parsed.exportedAt) : 'Không rõ';
+      const ok = confirm(
+        `XÁC NHẬN KHÔI PHỤC DỮ LIỆU VÀO ${targetLabel}?\n\n` +
+        `• File: ${file.name}\n` +
+        `• Thời gian sao lưu: ${timeStr}\n` +
+        `• Nội dung: ${yCnt} năm học, ${subCnt} môn học, ${lCnt} tựa bài, ${stdCnt} YCCĐ, ${qCnt} câu hỏi, ${uCnt} tài khoản.\n\n` +
+        `Lưu ý: Dữ liệu hiện tại trên ${targetLabel} sẽ được thay thế bằng bản backup này!`
+      );
+      if (!ok) return;
+
+      btn.disabled = true;
+      btn.textContent = '⏳ Đang khôi phục dữ liệu...';
+      const res = await api.restoreFromBackup(parsed);
+      state.currentYear = '';
+      state.currentSubjectId = '';
+      showToast(res.message || 'Khôi phục dữ liệu thành công!', 'success');
+      await reloadData();
+    } catch (err) {
+      showToast('Lỗi khôi phục file Backup: ' + err.message, 'error');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = oldText;
+      $('backupFileInput').value = '';
+    }
   });
 
   $('cfgAutoFallback').addEventListener('change', (e) => {

@@ -110,15 +110,7 @@ function createDefaultProfiles(legacyKey = '') {
 export function getConfig() {
   try {
     const raw = localStorage.getItem(STORAGE_KEYS.CONFIG);
-    const defaultGasUrl = (typeof window !== 'undefined' && typeof window.APP_DEFAULT_GAS_URL === 'string')
-      ? window.APP_DEFAULT_GAS_URL.trim()
-      : '';
-    const cfg = raw ? JSON.parse(raw) : { gasUrl: defaultGasUrl, geminiKey: '', geminiModel: 'gemini-2.5-flash-lite' };
-
-    // Tự động áp dụng URL Google Apps Script mặc định trong config.js nếu máy giáo viên chưa lưu URL riêng
-    if (!cfg.gasUrl && defaultGasUrl && defaultGasUrl.startsWith('https://script.google.com/')) {
-      cfg.gasUrl = defaultGasUrl;
-    }
+    const cfg = raw ? JSON.parse(raw) : { gasUrl: '', geminiKey: '', geminiModel: 'gemini-2.5-flash-lite' };
 
     // Tự động nhận URL Google Apps Script từ query param ?gas=... (tiện chia sẻ link cho giáo viên)
     if (typeof window !== 'undefined' && window.location && window.location.search) {
@@ -317,6 +309,35 @@ function initLocalDb() {
               if (st?.unit) q.unit = st.unit;
             }
           });
+          changed = true;
+        }
+        // Tự động tách các câu hỏi Đúng/Sai (TNDS) cũ dạng 4 ý thành 4 câu Đúng/Sai độc lập (mỗi ý 1 câu)
+        const hasLegacyMultiDs = (parsed.questions || []).some((q) => q.type === 'TNDS' && Array.isArray(q.options) && q.options.length > 0);
+        if (hasLegacyMultiDs) {
+          const nextQs = [];
+          (parsed.questions || []).forEach((q) => {
+            if (q.type === 'TNDS' && Array.isArray(q.options) && q.options.length > 0) {
+              const parts = String(q.correctAnswer || '').toUpperCase().match(/[ĐDS]/g) || [];
+              const stemClean = String(q.content || '').replace(/[:.]\s*$/, '').trim();
+              q.options.forEach((opt, oi) => {
+                const optClean = String(opt || '').trim();
+                if (!optClean) return;
+                const ans = parts[oi] === 'S' ? 'S' : 'Đ';
+                nextQs.push({
+                  ...q,
+                  id: `${q.id}_ds${oi + 1}`,
+                  content: stemClean && stemClean.length <= 160 && !optClean.toLowerCase().includes(stemClean.toLowerCase().slice(0, 20))
+                    ? `${optClean} (${stemClean})`
+                    : optClean,
+                  options: [],
+                  correctAnswer: ans
+                });
+              });
+            } else {
+              nextQs.push(q);
+            }
+          });
+          parsed.questions = nextQs;
           changed = true;
         }
         if (changed) localStorage.setItem(STORAGE_KEYS.DB, JSON.stringify(parsed));
@@ -805,12 +826,131 @@ export const api = {
       throw new Error('Vui lòng cấu hình URL Google Apps Script trước khi đồng bộ!');
     }
     const db = initLocalDb();
-    return await callGas('syncAllFromClient', {
-      schoolYears: db.schoolYears,
-      subjects: db.subjects,
-      standards: db.standards,
-      questions: db.questions
-    });
+    try {
+      return await callGas('syncAllFromClient', {
+        schoolYears: db.schoolYears,
+        subjects: db.subjects,
+        lessons: db.lessons,
+        standards: db.standards,
+        questions: db.questions
+      });
+    } catch (err) {
+      if (String(err.message || '').includes('Số cột trong dữ liệu không khớp') || String(err.message || '').includes('number of columns')) {
+        throw new Error(
+          'Bản Code.gs đang triển khai trên Google Apps Script là bản CŨ (thiếu cột Tựa bài học). ' +
+          'Hãy bấm nút "📋 Copy mã Code.gs mới nhất", dán đè vào Google Apps Script -> Lưu -> Triển khai -> Quản lý bản triển khai -> Sửa -> chọn "Phiên bản mới" -> Triển khai!'
+        );
+      }
+      throw err;
+    }
+  },
+
+  async exportBackupData(exportedBy = '') {
+    let data = null;
+    let source = 'local';
+
+    if (isGasConnected()) {
+      source = 'google_sheets';
+      try {
+        const res = await callGas('exportFullBackup', {});
+        data = res.data || null;
+      } catch (err) {
+        // Tương thích ngược với bản Google Apps Script chưa có action exportFullBackup
+        const res = await callGas('getAllData', { schoolYear: '', subjectId: '' });
+        data = res.data || {};
+      }
+    } else {
+      const db = initLocalDb();
+      data = {
+        users: db.users || [],
+        schoolYears: db.schoolYears || [],
+        subjects: db.subjects || [],
+        lessons: db.lessons || [],
+        standards: db.standards || [],
+        questions: db.questions || []
+      };
+    }
+
+    const cleanData = {
+      users: Array.isArray(data?.users) ? data.users : [],
+      schoolYears: Array.isArray(data?.schoolYears) ? data.schoolYears : [],
+      subjects: Array.isArray(data?.subjects) ? data.subjects : [],
+      lessons: Array.isArray(data?.lessons) ? data.lessons : [],
+      standards: Array.isArray(data?.standards) ? data.standards : [],
+      questions: Array.isArray(data?.questions) ? data.questions : []
+    };
+
+    return {
+      app: 'NganHangCauHoi_PhuQuoi',
+      version: 2,
+      source,
+      exportedAt: new Date().toISOString(),
+      exportedBy: exportedBy || 'admin',
+      counts: {
+        schoolYears: cleanData.schoolYears.length,
+        subjects: cleanData.subjects.length,
+        lessons: cleanData.lessons.length,
+        standards: cleanData.standards.length,
+        questions: cleanData.questions.length,
+        users: cleanData.users.length
+      },
+      data: cleanData
+    };
+  },
+
+  async restoreFromBackup(rawBackup) {
+    const payload = rawBackup?.data && typeof rawBackup.data === 'object' ? rawBackup.data : rawBackup;
+    if (!payload || typeof payload !== 'object') {
+      throw new Error('File backup không đúng định dạng JSON hợp lệ.');
+    }
+
+    const schoolYears = Array.isArray(payload.schoolYears) ? payload.schoolYears : [];
+    const subjects = Array.isArray(payload.subjects) ? payload.subjects : [];
+    const lessons = Array.isArray(payload.lessons) ? payload.lessons : [];
+    const standards = Array.isArray(payload.standards) ? payload.standards : [];
+    const questions = Array.isArray(payload.questions) ? payload.questions : [];
+    const users = Array.isArray(payload.users) ? payload.users : [];
+
+    if (subjects.length === 0 && standards.length === 0 && questions.length === 0 && lessons.length === 0) {
+      throw new Error('File backup không chứa dữ liệu Môn học, Tựa bài, YCCĐ hoặc Câu hỏi nào!');
+    }
+
+    if (isGasConnected()) {
+      const res = await callGas('syncAllFromClient', {
+        schoolYears,
+        subjects,
+        lessons,
+        standards,
+        questions,
+        users: users.filter((u) => u && u.username && u.password)
+      });
+      return {
+        ok: true,
+        target: 'google_sheets',
+        message: res.message || 'Đã khôi phục toàn bộ dữ liệu lên Google Sheets thành công!'
+      };
+    }
+
+    const curDb = initLocalDb();
+    // Nếu file backup có users kèm password thì khôi phục, ngược lại giữ nguyên users hiện tại để không mất quyền đăng nhập
+    const restoredUsers = users.some((u) => u && u.password)
+      ? users
+      : (curDb.users && curDb.users.length > 0 ? curDb.users : [...INITIAL_USERS]);
+
+    const nextDb = {
+      users: restoredUsers,
+      schoolYears: schoolYears.length > 0 ? schoolYears : curDb.schoolYears,
+      subjects: subjects.length > 0 ? subjects : curDb.subjects,
+      lessons,
+      standards,
+      questions
+    };
+    saveLocalDb(nextDb);
+    return {
+      ok: true,
+      target: 'local',
+      message: 'Đã khôi phục toàn bộ dữ liệu vào Local thành công!'
+    };
   },
 
   resetLocalDemoData() {

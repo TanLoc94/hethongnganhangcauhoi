@@ -40,15 +40,34 @@ const SLOTS = [
   { key: 'VDC_TL', level: 'VDC', type: 'TL' }
 ];
 
+function matchesExamRow(q, row) {
+  if (row.isOrphan && Array.isArray(row.allowedIds)) {
+    return row.allowedIds.includes(q.id);
+  }
+  if (row.standardId) {
+    const byId = String(q.standardId || '').trim() === String(row.standardId).trim();
+    if (byId) return true;
+    if (row.requirement) {
+      const sameReq = String(q.requirement || '').trim().toLowerCase() === String(row.requirement).trim().toLowerCase();
+      const sameUnitOrLesson =
+        (row.unit && q.unit === row.unit) ||
+        (row.lessonTitle && q.lessonTitle === row.lessonTitle);
+      return sameReq && sameUnitOrLesson;
+    }
+    return false;
+  }
+  return q.topic === row.topic && q.unit === row.unit;
+}
+
 /**
  * Tự động phân bổ số lượng câu hỏi TNKQ, Đúng/Sai, Tự luận theo đúng yêu cầu người dùng
- * vào bảng ma trận các đơn vị kiến thức, ưu tiên tỉ lệ: Biết 40% - Hiểu 30% - Vận dụng 20% - VD cao 10%
+ * vào bảng ma trận các đơn vị kiến thức / yêu cầu cần đạt, ưu tiên tỉ lệ: Biết 40% - Hiểu 30% - Vận dụng 20% - VD cao 10%
  */
 export function suggestMatrix40302010({
   unitList,
   gradeQuestions,
   tnPoint = 0.25,
-  dsPoint = 1.0,
+  dsPoint = 0.25,
   tlPoint = 1.0,
   targetTnCount = null,
   targetDsCount = null,
@@ -69,7 +88,7 @@ export function suggestMatrix40302010({
     availMap[u.key] = {};
     SLOTS.forEach((s) => {
       availMap[u.key][s.key] = gradeQuestions.filter(
-        (q) => q.topic === u.topic && q.unit === u.unit && q.level === s.level && q.type === s.type
+        (q) => matchesExamRow(q, u) && q.level === s.level && q.type === s.type
       ).length;
     });
   });
@@ -196,7 +215,7 @@ export function suggestMatrix40302010({
  */
 export function generateRandomExam({ meta, unitRows, allQuestions, allStandards }) {
   const tnPoint = Number(meta.tnPoint) || 0.25;
-  const dsPoint = Number(meta.dsPoint) || 1.0;
+  const dsPoint = Number(meta.dsPoint) || 0.25;
   const tlPoint = Number(meta.tlPoint) || 1.0;
 
   const warnings = [];
@@ -204,20 +223,29 @@ export function generateRandomExam({ meta, unitRows, allQuestions, allStandards 
   const selectedDS = [];
   const selectedTL = [];
   const usedIds = new Set();
-  const activeRows = [];
+  const activeRowMap = new Map();
 
   for (const row of unitRows) {
     const c = row.counts || {};
     const totalReq = SLOTS.reduce((s, slot) => s + (Number(c[slot.key]) || 0), 0);
     if (totalReq <= 0) continue;
 
-    const rowResult = {
-      topic: row.topic,
-      unit: row.unit,
-      standardIds: row.standardIds,
-      picked: {}
-    };
-    SLOTS.forEach((s) => (rowResult.picked[s.key] = []));
+    const groupKey = `${row.topic}|||${row.unit}`;
+    let rowResult = activeRowMap.get(groupKey);
+    if (!rowResult) {
+      rowResult = {
+        topic: row.topic,
+        unit: row.unit,
+        standardIds: [],
+        picked: {}
+      };
+      SLOTS.forEach((s) => (rowResult.picked[s.key] = []));
+      activeRowMap.set(groupKey, rowResult);
+    }
+
+    (row.standardIds || []).forEach((sid) => {
+      if (sid && !rowResult.standardIds.includes(sid)) rowResult.standardIds.push(sid);
+    });
 
     for (const slot of SLOTS) {
       const need = Number(c[slot.key]) || 0;
@@ -225,17 +253,17 @@ export function generateRandomExam({ meta, unitRows, allQuestions, allStandards 
 
       const pool = allQuestions.filter((q) =>
         !usedIds.has(q.id) &&
-        q.grade === String(meta.grade) &&
-        q.topic === row.topic &&
-        q.unit === row.unit &&
+        String(q.grade) === String(meta.grade) &&
+        matchesExamRow(q, row) &&
         q.level === slot.level &&
         q.type === slot.type
       );
 
       const chosen = shuffleArray(pool).slice(0, need);
       if (chosen.length < need) {
+        const label = row.requirement ? `${row.unit} – ${row.requirement}` : row.unit;
         warnings.push(
-          `"${row.unit}" (${slot.level} - ${slot.type}): yêu cầu ${need} câu nhưng ngân hàng chỉ có ${chosen.length} câu.`
+          `"${label}" (${slot.level} - ${slot.type}): yêu cầu ${need} câu nhưng ngân hàng chỉ có ${chosen.length} câu.`
         );
       }
 
@@ -249,9 +277,9 @@ export function generateRandomExam({ meta, unitRows, allQuestions, allStandards 
         else selectedTL.push(cloned);
       });
     }
-
-    activeRows.push(rowResult);
   }
+
+  const activeRows = Array.from(activeRowMap.values());
 
   selectedTN.forEach((q, idx) => {
     q.examNumber = idx + 1;
@@ -598,9 +626,8 @@ export function renderExamPaperHtml(exam) {
   `).join('');
 
   const dsHtml = selectedDS.map((q) => `
-    <div style="margin-bottom:12px;">
-      <div><strong>Câu ${q.examNumber} (${q.examPoints} điểm):</strong> ${escapeHtml(q.content)}</div>
-      ${(q.options || []).map((opt, idx) => `<div style="margin-left:18px;margin-top:3px;"><strong>${labelsDS[idx]})</strong> ${escapeHtml(opt)}</div>`).join('')}
+    <div style="margin-bottom:9px;">
+      <div><strong>Câu ${q.examNumber} (${q.examPoints} điểm):</strong> ${escapeHtml(q.content)} &nbsp; <em>(☐ Đúng &nbsp;&nbsp; ☐ Sai)</em></div>
     </div>
   `).join('');
 
@@ -652,8 +679,7 @@ export function renderExamPaperHtml(exam) {
           ${romans[sectionIdx++ - 1]}. PHẦN TRẮC NGHIỆM ĐÚNG / SAI (${dsTotalPts} điểm)
         </h3>
         <p style="font-style:italic;margin:0 0 10px;">
-          Trong mỗi ý a), b), c), d) ở mỗi câu, thí sinh chọn Đúng hoặc Sai.
-          (Quy tắc tính điểm: đúng 1 ý được 0,25 điểm; đúng 2 ý được 0,5 điểm; đúng 3 ý được 0,75 điểm; đúng cả 4 ý được 1,0 điểm).
+          Thí sinh xác định mỗi phát biểu sau đây là Đúng (Đ) hay Sai (S):
         </p>
         ${dsHtml}
       ` : ''}
@@ -699,32 +725,22 @@ export function renderAnswerKeyHtml(exam) {
 
   let dsGrid = '';
   if (selectedDS.length > 0) {
-    const dsRows = selectedDS.map((q) => {
-      const parts = String(q.correctAnswer || 'Đ,Đ,S,S').split(',');
-      return `
-        <tr>
-          <td style="text-align:center;font-weight:bold;">Câu ${q.examNumber}</td>
-          <td style="text-align:center;font-weight:bold;">${parts[0] === 'S' ? 'Sai' : 'Đúng'}</td>
-          <td style="text-align:center;font-weight:bold;">${parts[1] === 'S' ? 'Sai' : 'Đúng'}</td>
-          <td style="text-align:center;font-weight:bold;">${parts[2] === 'S' ? 'Sai' : 'Đúng'}</td>
-          <td style="text-align:center;font-weight:bold;">${parts[3] === 'S' ? 'Sai' : 'Đúng'}</td>
-          <td style="text-align:center;font-weight:bold;">${q.examPoints}đ</td>
-        </tr>
-      `;
-    }).join('');
+    const perRow = 10;
+    let dsRowsHtml = '';
+    for (let i = 0; i < selectedDS.length; i += perRow) {
+      const chunk = selectedDS.slice(i, i + perRow);
+      dsRowsHtml += '<tr><th style="width:75px;">Câu</th>' + chunk.map((q) => `<th>${q.examNumber}</th>`).join('') + '</tr>';
+      dsRowsHtml += '<tr><th>Đáp án</th>' + chunk.map((q) => {
+        const isFalse = /^s/i.test(String(q.correctAnswer || '').trim());
+        return `<td style="text-align:center;font-weight:bold;">${isFalse ? 'Sai (S)' : 'Đúng (Đ)'}</td>`;
+      }).join('') + '</tr>';
+      dsRowsHtml += '<tr><th>Điểm</th>' + chunk.map((q) => `<td style="text-align:center;">${q.examPoints}</td>`).join('') + '</tr>';
+    }
     dsGrid = `
-      <h3 style="font-size:12pt;font-weight:bold;margin:14px 0 6px;">
+      <h3 style="font-size:12pt;font-weight:bold;margin:14px 0 8px;">
         ${romans[sectionIdx++ - 1]}. ĐÁP ÁN TRẮC NGHIỆM ĐÚNG / SAI (${dsTotalPts} điểm)
       </h3>
-      <p style="font-style:italic;margin:0 0 8px;font-size:10.5pt;">
-        Thang điểm chuẩn mỗi câu 1,0đ: Đúng 1 ý: 0,25đ • Đúng 2 ý: 0,5đ • Đúng 3 ý: 0,75đ • Đúng 4 ý: 1,0đ.
-      </p>
-      <table class="doc-table">
-        <thead>
-          <tr><th>Câu</th><th>Ý a)</th><th>Ý b)</th><th>Ý c)</th><th>Ý d)</th><th>Điểm tối đa</th></tr>
-        </thead>
-        <tbody>${dsRows}</tbody>
-      </table>
+      <table class="doc-table">${dsRowsHtml}</table>
     `;
   }
 
@@ -876,13 +892,9 @@ export function renderStudyGuideHtml({
         const lvlTag = options.showLevelSuffix
           ? ` <strong>(${levelSuffixMap[q.level] || q.level})</strong>`
           : '';
-        const dsOpts = (q.options || []).map((opt, idx) =>
-          `<div style="margin-left:16px;margin-top:2px;"><strong>${labelsDS[idx]})</strong> ${escapeHtml(opt)}</div>`
-        ).join('');
         return `
-          <div style="margin-bottom:9px;">
-            <div><strong>Câu ${dsCounter}:</strong> ${escapeHtml(q.content)}${lvlTag}</div>
-            ${dsOpts}
+          <div style="margin-bottom:7px;">
+            <div><strong>Câu ${dsCounter}:</strong> ${escapeHtml(q.content)}${lvlTag} &nbsp; <em>(☐ Đúng &nbsp; ☐ Sai)</em></div>
           </div>
         `;
       }).join('')}
@@ -956,25 +968,28 @@ export function renderStudyGuideHtml({
 
     let dsTablePart = '';
     if (allDsNumbered.length > 0) {
-      const dsRows = allDsNumbered.map(({ num, q }) => {
-        const parts = String(q.correctAnswer || 'Đ,Đ,S,S').split(',');
-        return `
+      const halfDs = Math.ceil(allDsNumbered.length / 2);
+      let dsRows = '';
+      for (let i = 0; i < halfDs; i++) {
+        const left = allDsNumbered[i];
+        const right = allDsNumbered[i + halfDs];
+        const fmtDs = (ans) => (/^s/i.test(String(ans || '').trim()) ? 'Sai (S)' : 'Đúng (Đ)');
+        dsRows += `
           <tr>
-            <td style="text-align:center;font-weight:bold;">Câu ${num}</td>
-            <td style="text-align:center;font-weight:bold;">${parts[0] === 'S' ? 'Sai' : 'Đúng'}</td>
-            <td style="text-align:center;font-weight:bold;">${parts[1] === 'S' ? 'Sai' : 'Đúng'}</td>
-            <td style="text-align:center;font-weight:bold;">${parts[2] === 'S' ? 'Sai' : 'Đúng'}</td>
-            <td style="text-align:center;font-weight:bold;">${parts[3] === 'S' ? 'Sai' : 'Đúng'}</td>
+            <td style="text-align:center;font-weight:bold;width:15%;">${left.num}</td>
+            <td style="text-align:center;font-weight:bold;width:35%;">${fmtDs(left.q.correctAnswer)}</td>
+            <td style="text-align:center;font-weight:bold;width:15%;">${right ? right.num : '&nbsp;'}</td>
+            <td style="text-align:center;font-weight:bold;width:35%;">${right ? fmtDs(right.q.correctAnswer) : '&nbsp;'}</td>
           </tr>
         `;
-      }).join('');
+      }
       dsTablePart = `
         <div style="text-align:center;font-weight:bold;margin-bottom:6px;text-transform:uppercase;">
           BẢNG ĐÁP ÁN TRẮC NGHIỆM ĐÚNG / SAI
         </div>
         <table class="doc-table" style="width:85%;margin:0 auto;">
           <thead>
-            <tr><th>Câu</th><th>Ý a)</th><th>Ý b)</th><th>Ý c)</th><th>Ý d)</th></tr>
+            <tr><th>Câu</th><th>Đáp án</th><th>Câu</th><th>Đáp án</th></tr>
           </thead>
           <tbody>${dsRows}</tbody>
         </table>
@@ -1054,6 +1069,111 @@ export function renderStudyGuideHtml({
       </table>
 
       ${answerTableHtml}
+    </div>
+  `;
+}
+
+/**
+ * Xuất toàn bộ câu hỏi trong Ngân hàng câu hỏi theo một Yêu cầu cần đạt (hoặc bộ lọc hiện tại) ra file Word (.doc)
+ */
+export function renderQuestionBankExportHtml({
+  schoolName = 'TRƯỜNG THCS VÀ THPT PHÚ QUỚI',
+  subjectName = 'Tin học',
+  bookSeries = '',
+  schoolYear = '',
+  grade = '',
+  standardObj = null,
+  questions = []
+}) {
+  const levelMap = { NB: 'Biết', TH: 'Hiểu', VD: 'Vận dụng', VDC: 'Vận dụng cao' };
+  const levelOrder = { NB: 1, TH: 2, VD: 3, VDC: 4 };
+  const sortByLvl = (arr) => [...arr].sort((a, b) => (levelOrder[a.level] || 99) - (levelOrder[b.level] || 99));
+
+  const tnList = sortByLvl(questions.filter((q) => q.type === 'TNKQ'));
+  const dsList = sortByLvl(questions.filter((q) => q.type === 'TNDS'));
+  const tlList = sortByLvl(questions.filter((q) => q.type === 'TL'));
+  const labelsTN = ['A', 'B', 'C', 'D'];
+  const labelsDS = ['a', 'b', 'c', 'd'];
+
+  const renderTn = tnList.map((q, idx) => `
+    <div style="margin-bottom:10px;">
+      <div><strong>Câu ${idx + 1}:</strong> ${escapeHtml(q.content)}</div>
+      ${(q.options || []).map((opt, oi) => `<div><strong>${labelsTN[oi]}.</strong> ${escapeHtml(opt)}</div>`).join('')}
+      <div><strong>Đáp án:</strong> ${escapeHtml(q.correctAnswer)}</div>
+    </div>
+  `).join('');
+
+  const renderDs = dsList.map((q, idx) => {
+    const isFalse = /^s/i.test(String(q.correctAnswer || '').trim());
+    return `
+      <div style="margin-bottom:10px;">
+        <div><strong>Câu ${idx + 1}:</strong> ${escapeHtml(q.content)}</div>
+        <div><strong>Đáp án:</strong> ${isFalse ? 'S' : 'Đ'}</div>
+      </div>
+    `;
+  }).join('');
+
+  const renderTl = tlList.map((q, idx) => `
+    <div style="margin-bottom:10px;">
+      <div><strong>Câu ${idx + 1}:</strong> <span style="white-space:pre-line;">${escapeHtml(q.content)}</span></div>
+      <div><strong>Đáp án:</strong> <span style="white-space:pre-line;">${escapeHtml(q.correctAnswer)}</span></div>
+    </div>
+  `).join('');
+
+  const metaBoxHtml = standardObj
+    ? `
+      <div style="border:1px solid #000;padding:8px 12px;margin-bottom:14px;background:#f8fafc;">
+        <div><strong>Chủ đề:</strong> ${escapeHtml(standardObj.topic)}</div>
+        ${standardObj.lessonTitle ? `<div><strong>Tựa bài học:</strong> ${escapeHtml(standardObj.lessonTitle)}</div>` : ''}
+        <div><strong>Đơn vị kiến thức:</strong> ${escapeHtml(standardObj.unit)}</div>
+        <div><strong>Yêu cầu cần đạt:</strong> ${escapeHtml(standardObj.requirement)}</div>
+        <div style="margin-top:4px;"><strong>Tổng số câu hỏi xuất:</strong> ${questions.length} câu (${tnList.length} TNKQ • ${dsList.length} Đúng/Sai • ${tlList.length} Tự luận)</div>
+      </div>
+    `
+    : `
+      <div style="border:1px solid #000;padding:8px 12px;margin-bottom:14px;background:#f8fafc;">
+        <div><strong>Phạm vi:</strong> Toàn bộ câu hỏi theo bộ lọc hiện tại — Môn ${escapeHtml(subjectName)} Lớp ${escapeHtml(grade)}</div>
+        <div><strong>Tổng số câu hỏi xuất:</strong> ${questions.length} câu (${tnList.length} TNKQ • ${dsList.length} Đúng/Sai • ${tlList.length} Tự luận)</div>
+      </div>
+    `;
+
+  return `
+    <div class="doc-section">
+      <table class="doc-table" style="margin-bottom:12px;">
+        <tr>
+          <td style="width:42%;text-align:center;vertical-align:middle;font-weight:bold;font-size:12pt;padding:8px;">
+            ${escapeHtml(schoolName)}
+          </td>
+          <td style="width:58%;text-align:center;vertical-align:middle;font-weight:bold;font-size:12pt;padding:8px;line-height:1.4;">
+            <div>NGÂN HÀNG CÂU HỎI THEO YÊU CẦU CẦN ĐẠT</div>
+            <div>MÔN: ${escapeHtml(subjectName.toUpperCase())} – LỚP ${escapeHtml(grade)} ${bookSeries ? `(${escapeHtml(bookSeries)})` : ''}</div>
+            <div>NĂM HỌC ${escapeHtml(schoolYear)}</div>
+          </td>
+        </tr>
+      </table>
+
+      ${metaBoxHtml}
+
+      ${tnList.length > 0 ? `
+        <h3 style="font-size:12.5pt;font-weight:bold;margin:10px 0 8px;text-transform:uppercase;">
+          I. TRẮC NGHIỆM KHÁCH QUAN (${tnList.length} câu)
+        </h3>
+        ${renderTn}
+      ` : ''}
+
+      ${dsList.length > 0 ? `
+        <h3 style="font-size:12.5pt;font-weight:bold;margin:14px 0 8px;text-transform:uppercase;">
+          II. TRẮC NGHIỆM ĐÚNG / SAI (${dsList.length} câu)
+        </h3>
+        ${renderDs}
+      ` : ''}
+
+      ${tlList.length > 0 ? `
+        <h3 style="font-size:12.5pt;font-weight:bold;margin:14px 0 8px;text-transform:uppercase;">
+          III. TỰ LUẬN (${tlList.length} câu)
+        </h3>
+        ${renderTl}
+      ` : ''}
     </div>
   `;
 }

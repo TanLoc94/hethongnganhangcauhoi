@@ -128,13 +128,30 @@ export function parseQuestionsFromText(rawText) {
         explanation: explanationText
       });
     } else if (hasDs) {
+      // Tự động tách khối Đúng/Sai 4 ý thành từng câu Đúng/Sai độc lập (mỗi ý 1 câu)
       const tokens = answerText.toUpperCase().match(/[ĐDS]/g) || ['Đ', 'Đ', 'S', 'S'];
-      const norm = [0, 1, 2, 3].map((idx) => (tokens[idx] === 'S' ? 'S' : 'Đ')).join(',');
+      const subItems = [dsOptions.a, dsOptions.b, dsOptions.c, dsOptions.d];
+      const stemClean = content.replace(/[:.]\s*$/, '').trim();
+      subItems.forEach((subText, idx) => {
+        const cleanSub = String(subText || '').trim();
+        if (!cleanSub) return;
+        parsed.push({
+          type: 'TNDS',
+          content: stemClean && stemClean.length <= 160 && !cleanSub.toLowerCase().includes(stemClean.toLowerCase().slice(0, 20))
+            ? `${cleanSub} (${stemClean})`
+            : cleanSub,
+          options: [],
+          correctAnswer: tokens[idx] === 'S' ? 'S' : 'Đ',
+          explanation: explanationText
+        });
+      });
+    } else if (/^(?:đ|d|đúng|s|sai|true|false)\.?$/i.test(answerText.trim())) {
+      const isFalse = /^(?:s|sai|false)\.?$/i.test(answerText.trim());
       parsed.push({
         type: 'TNDS',
         content,
-        options: [dsOptions.a, dsOptions.b, dsOptions.c, dsOptions.d],
-        correctAnswer: norm,
+        options: [],
+        correctAnswer: isFalse ? 'S' : 'Đ',
         explanation: explanationText
       });
     } else {
@@ -355,4 +372,141 @@ export function smartVietnameseClassify(q, standards) {
     level,
     aiReason: `🤖 AI gợi ý: Đơn vị "${bestStd.unit}" (${kwNote}) • Mức ${LEVELS[level]?.short}: ${levelReason}`
   };
+}
+
+
+/**
+ * Tạo Prompt chuẩn để giáo viên Copy thủ công dán sang ChatGPT / Gemini Web / Claude
+ * nhằm tham khảo Mức độ nhận thức (NB / TH / VD / VDC) và Yêu cầu cần đạt cho các câu hỏi vừa upload từ Word.
+ */
+export function buildWordClassifyPrompt({ parsedQuestions = [], standards = [], subjectName = 'Tin học', grade = '6' }) {
+  const stdLines = standards.map((s, i) =>
+    `[${i}] (${s.lessonTitle || s.unit} | ${s.unit}) ${s.requirement}`
+  ).join('\n');
+
+  const qLines = parsedQuestions.map((q, idx) => {
+    let body = `Câu ${idx + 1} (${q.type}): ${q.content}`;
+    if (q.type === 'TNKQ' && Array.isArray(q.options) && q.options.length > 0) {
+      const letters = ['A', 'B', 'C', 'D'];
+      body += '\n' + q.options.map((o, i) => `  ${letters[i]}. ${o}`).join('\n');
+    } else if (q.type === 'TNDS' && Array.isArray(q.options) && q.options.length > 0) {
+      const letters = ['a', 'b', 'c', 'd'];
+      body += '\n' + q.options.map((o, i) => `  ${letters[i]}) ${o}`).join('\n');
+    }
+    if (q.correctAnswer) body += `\n  Đáp án: ${q.correctAnswer}`;
+    return body;
+  }).join('\n\n');
+
+  return `Bạn là chuyên gia đánh giá câu hỏi kiểm tra chuẩn CTGDPT 2018 môn ${subjectName} lớp ${grade}.
+Hãy đọc danh sách Yêu cầu cần đạt (đánh số [0]..[${Math.max(0, standards.length - 1)}]) và danh sách ${parsedQuestions.length} câu hỏi tôi vừa tải lên từ file Word bên dưới, rồi xác định cho TỪNG CÂU:
+- Mã Yêu cầu cần đạt khớp nhất (0..${Math.max(0, standards.length - 1)})
+- Mức độ nhận thức chính xác: NB (Biết / Nhận biết), TH (Hiểu / Thông hiểu), VD (Vận dụng), VDC (Vận dụng cao)
+- Lý do ngắn gọn (tối đa 12 từ)
+
+DANH SÁCH YÊU CẦU CẦN ĐẠT LỚP ${grade}:
+${stdLines}
+
+DANH SÁCH ${parsedQuestions.length} CÂU HỎI CẦN PHÂN LOẠI:
+${qLines}
+
+HÃY TRẢ LỜI ĐÚNG ĐỊNH DẠNG SAU (mỗi câu 1 dòng để tôi dán ngược vào phần mềm):
+Câu 1 | YCCĐ: 0 | Mức độ: NB | Lý do: ...
+Câu 2 | YCCĐ: 1 | Mức độ: TH | Lý do: ...`;
+}
+
+/**
+ * Bóc tách kết quả phân loại Mức độ & Yêu cầu cần đạt do giáo viên dán từ ChatGPT / Gemini Web / Claude
+ * Hỗ trợ cả định dạng dòng "Câu 1 | YCCĐ: 0 | Mức độ: NB | Lý do: ..." lẫn mảng JSON!
+ */
+export function parseExternalAiClassifyResult(rawText, currentItems = [], standards = []) {
+  const text = String(rawText || '').trim();
+  if (!text || !currentItems.length) {
+    return { updatedCount: 0, items: currentItems };
+  }
+
+  const normalizeLevel = (rawLvl) => {
+    const s = String(rawLvl || '').trim().toLowerCase();
+    if (!s) return null;
+    if (/\bvdc\b|vận dụng cao/i.test(s)) return 'VDC';
+    if (/\bvd\b|vận dụng/i.test(s)) return 'VD';
+    if (/\bth\b|thông hiểu|\bhiểu\b/i.test(s)) return 'TH';
+    if (/\bnb\b|nhận biết|\bbiết\b/i.test(s)) return 'NB';
+    return null;
+  };
+
+  const updatesMap = new Map();
+
+  // 1. Thử parse JSON array trước nếu AI trả JSON
+  const jsonMatch = text.match(/\[[\s\S]*\]/);
+  if (jsonMatch) {
+    try {
+      const arr = JSON.parse(jsonMatch[0]);
+      if (Array.isArray(arr)) {
+        arr.forEach((row) => {
+          const qIdx = row.qIndex !== undefined
+            ? Number(row.qIndex)
+            : (row.q !== undefined ? Number(row.q) - 1 : (row.cau !== undefined ? Number(row.cau) - 1 : -1));
+          if (qIdx >= 0 && qIdx < currentItems.length) {
+            const stdIdx = row.stdIndex !== undefined ? Number(row.stdIndex) : (row.std !== undefined ? Number(row.std) : null);
+            const lvl = normalizeLevel(row.level || row.mucDo);
+            const reason = String(row.aiReason || row.reason || row.lyDo || '').trim();
+            updatesMap.set(qIdx, { stdIdx, level: lvl, reason });
+          }
+        });
+      }
+    } catch {
+      // Fallback sang parser từng dòng văn bản bên dưới
+    }
+  }
+
+  // 2. Parse từng dòng văn bản dạng: "Câu 1 | YCCĐ: 0 | Mức độ: NB | Lý do: ..." hoặc bảng Markdown
+  // Tự động tách xuống dòng trước mỗi "Câu <số>" để xử lý trường hợp ChatGPT/Gemini dán tất cả câu trên cùng 1 dòng!
+  if (updatesMap.size === 0) {
+    const normalizedText = text
+      .replace(/\*\*/g, '')
+      .replace(/([^\n])\s*(?=(?:Câu|Question)\s+\d+\s*[|:\-.])/gi, '$1\n');
+    const lines = normalizedText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    for (const line of lines) {
+      const qMatch = line.match(/(?:câu|question|\|)\s*(\d+)/i) || line.match(/^(\d+)[.):\s|]/);
+      if (!qMatch) continue;
+      const qNum = Number(qMatch[1]);
+      const qIdx = qNum - 1;
+      if (qIdx < 0 || qIdx >= currentItems.length) continue;
+
+      let stdIdx = null;
+      const stdMatch = line.match(/(?:yccđ|yccd|yêu cầu cần đạt|std|mã)\s*[:=\-]?\s*\[?(\d+)\]?/i);
+      if (stdMatch) stdIdx = Number(stdMatch[1]);
+
+      const lvlMatch = line.match(/(?:mức độ|mức|level)\s*[:=\-]?\s*([^|\n,;]+)/i);
+      const level = normalizeLevel(lvlMatch ? lvlMatch[1] : line);
+
+      const reasonMatch = line.match(/(?:lý do|lí do|giải thích|reason)\s*[:=\-]?\s*(.+)$/i);
+      const reason = reasonMatch ? reasonMatch[1].replace(/\|+\s*$/, '').trim() : '';
+
+      if (level || stdIdx !== null) {
+        updatesMap.set(qIdx, { stdIdx, level, reason });
+      }
+    }
+  }
+
+  let updatedCount = 0;
+  const nextItems = currentItems.map((item, idx) => {
+    const upd = updatesMap.get(idx);
+    if (!upd) return item;
+    updatedCount++;
+    const pickedStd = (upd.stdIdx !== null && !Number.isNaN(upd.stdIdx) && standards[upd.stdIdx])
+      ? standards[upd.stdIdx]
+      : standards.find((s) => s.id === item.standardId) || standards[0];
+    const pickedLvl = upd.level || item.level || 'NB';
+    return {
+      ...item,
+      standardId: pickedStd ? pickedStd.id : item.standardId,
+      suggestedUnit: pickedStd ? pickedStd.unit : item.suggestedUnit,
+      suggestedReq: pickedStd ? pickedStd.requirement : item.suggestedReq,
+      level: pickedLvl,
+      aiReason: `📋 ChatGPT / Gemini Web: ${upd.reason || `Mức ${LEVELS[pickedLvl]?.short} • ${pickedStd?.unit || ''}`}`
+    };
+  });
+
+  return { updatedCount, items: nextItems };
 }

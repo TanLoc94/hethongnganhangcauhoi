@@ -19,7 +19,7 @@ export const LEVELS = {
 
 export const QUESTION_TYPES = {
   TNKQ: { code: 'TNKQ', label: 'Trắc nghiệm (A, B, C, D)', short: 'TNKQ', badgeClass: 'badge-tn' },
-  TNDS: { code: 'TNDS', label: 'Trắc nghiệm Đúng/Sai (4 ý)', short: 'Đúng/Sai', badgeClass: 'badge-tnds' },
+  TNDS: { code: 'TNDS', label: 'Trắc nghiệm Đúng/Sai (Đ/S)', short: 'Đúng/Sai', badgeClass: 'badge-tnds' },
   TL: { code: 'TL', label: 'Tự luận (TL)', short: 'Tự luận', badgeClass: 'badge-tl' }
 };
 
@@ -394,18 +394,34 @@ export function buildSeedQuestions(standards, schoolYear = '2026-2027') {
       correctAnswer: 'A',
       explanation: 'Máy tính là công cụ hiệu quả để thu thập, lưu trữ, xử lí và truyền thông tin với tốc độ cao và độ chính xác lớn.'
     },
-    // Câu hỏi Trắc nghiệm Đúng / Sai (TNDS) Lớp 6
+    // Các câu hỏi Trắc nghiệm Đúng / Sai (mỗi ý là 1 câu riêng) Lớp 6
+    {
+      grade: '6', kw: 'vật mang tin', level: 'NB', type: 'TNDS',
+      content: 'Cuốn sách giáo khoa Tin học 6 in dòng chữ "1 Byte = 8 bit" là vật mang tin.',
+      options: [],
+      correctAnswer: 'Đ',
+      explanation: 'Sách giáo khoa là phương tiện vật chất dùng để lưu trữ và truyền tải thông tin nên là vật mang tin.'
+    },
+    {
+      grade: '6', kw: 'thông tin và dữ liệu', level: 'NB', type: 'TNDS',
+      content: 'Dòng chữ "1 Byte = 8 bit" in trên trang giấy sách giáo khoa là dữ liệu dạng văn bản.',
+      options: [],
+      correctAnswer: 'Đ',
+      explanation: 'Chữ viết và con số được ghi trên vật mang tin là dữ liệu dạng văn bản.'
+    },
     {
       grade: '6', kw: 'thông tin và dữ liệu', level: 'TH', type: 'TNDS',
-      content: 'Khi em đọc cuốn sách giáo khoa Tin học 6 có in dòng chữ "1 Byte = 8 bit". Xét các nhận định sau về thông tin, dữ liệu và vật mang tin:',
-      options: [
-        'Cuốn sách giáo khoa là vật mang tin.',
-        'Dòng chữ "1 Byte = 8 bit" in trên trang giấy là dữ liệu dạng văn bản.',
-        'Kiến thức em hiểu được rằng 1 Byte gồm 8 bit là thông tin.',
-        'Nếu cuốn sách bị ướt làm nhòe hết chữ thì thông tin trong đầu em đã học trước đó cũng tự động biến mất.'
-      ],
-      correctAnswer: 'Đ,Đ,Đ,S',
-      explanation: 'Ý a, b, c Đúng theo khái niệm SGK Tin học 6 KNTT. Ý d Sai vì thông tin đã được con người tiếp nhận và ghi nhớ không mất đi khi vật mang tin bị hỏng.'
+      content: 'Kiến thức em hiểu được rằng 1 Byte gồm 8 bit sau khi đọc sách là thông tin.',
+      options: [],
+      correctAnswer: 'Đ',
+      explanation: 'Thông tin là những gì đem lại sự hiểu biết cho con người từ dữ liệu.'
+    },
+    {
+      grade: '6', kw: 'vật mang tin', level: 'TH', type: 'TNDS',
+      content: 'Nếu cuốn sách giáo khoa bị ướt làm nhòe hết chữ thì thông tin trong đầu em đã học trước đó cũng tự động biến mất.',
+      options: [],
+      correctAnswer: 'S',
+      explanation: 'Sai vì thông tin đã được con người tiếp nhận và ghi nhớ không mất đi khi vật mang tin bị hỏng.'
     },
 
     // ==================== LỚP 6 - CHỦ ĐỀ A: XỬ LÍ THÔNG TIN ====================
@@ -540,16 +556,32 @@ export function buildSeedQuestions(standards, schoolYear = '2026-2027') {
       explanation: 'Switch (bộ chuyển mạch) có nhiều cổng cắm cáp mạng để kết nối các máy tính và thiết bị trong mạng LAN.'
     },
     {
-      grade: '6', kw: 'thành phần chủ yếu của một mạng máy tính', level: 'VD', type: 'TNDS',
-      content: 'Gia đình bạn Hùng lắp đặt một bộ phát Wi-Fi (Access Point) ở phòng khách để kết nối Internet cho 2 điện thoại, 1 máy tính bảng và 1 tivi thông minh. Xét các phát biểu sau:',
-      options: [
-        'Mạng gia đình bạn Hùng đang sử dụng là mạng không dây.',
-        'Các thiết bị đầu cuối trong mạng gồm 2 điện thoại, 1 máy tính bảng và 1 tivi thông minh.',
-        'Bộ phát Wi-Fi đóng vai trò là thiết bị kết nối mạng.',
-        'Để điện thoại kết nối được Wi-Fi thì bắt buộc phải cắm cáp mạng trực tiếp vào điện thoại.'
-      ],
-      correctAnswer: 'Đ,Đ,Đ,S',
-      explanation: 'Ý a, b, c Đúng; ý d Sai vì điện thoại kết nối qua sóng vô tuyến (Wi-Fi), không cần dây cáp.'
+      grade: '6', kw: 'mạng không dây tiện dụng hơn mạng có dây', level: 'NB', type: 'TNDS',
+      content: 'Mạng gia đình sử dụng bộ phát Wi-Fi (Access Point) để kết nối Internet cho điện thoại và máy tính bảng là mạng không dây.',
+      options: [],
+      correctAnswer: 'Đ',
+      explanation: 'Mạng sử dụng sóng vô tuyến Wi-Fi để kết nối các thiết bị là mạng không dây.'
+    },
+    {
+      grade: '6', kw: 'thành phần chủ yếu của một mạng máy tính', level: 'TH', type: 'TNDS',
+      content: 'Trong mạng gia đình, điện thoại thông minh, máy tính bảng và tivi thông minh đóng vai trò là các thiết bị đầu cuối.',
+      options: [],
+      correctAnswer: 'Đ',
+      explanation: 'Các thiết bị trực tiếp gửi/nhận dữ liệu của người dùng là thiết bị đầu cuối.'
+    },
+    {
+      grade: '6', kw: 'thành phần chủ yếu của một mạng máy tính', level: 'NB', type: 'TNDS',
+      content: 'Bộ phát Wi-Fi (Access Point) đóng vai trò là thiết bị kết nối mạng.',
+      options: [],
+      correctAnswer: 'Đ',
+      explanation: 'Access Point là thiết bị kết nối không dây cho các thiết bị đầu cuối.'
+    },
+    {
+      grade: '6', kw: 'mạng không dây tiện dụng hơn mạng có dây', level: 'TH', type: 'TNDS',
+      content: 'Để điện thoại thông minh kết nối được với mạng Wi-Fi thì bắt buộc phải cắm dây cáp mạng trực tiếp vào điện thoại.',
+      options: [],
+      correctAnswer: 'S',
+      explanation: 'Sai vì điện thoại kết nối Wi-Fi bằng sóng vô tuyến, không cần dây cáp mạng.'
     },
 
     // ==================== LỚP 7 ====================
@@ -576,15 +608,31 @@ export function buildSeedQuestions(standards, schoolYear = '2026-2027') {
     },
     {
       grade: '7', kw: 'hàm đơn giản như MAX, MIN, SUM', level: 'VD', type: 'TNDS',
-      content: 'Trong trang tính Excel, các ô B1=5, B2=9, B3=7, B4=3. Xét kết quả các hàm sau:',
-      options: [
-        'Hàm =SUM(B1:B4) cho kết quả bằng 24.',
-        'Hàm =MAX(B1:B4) cho kết quả bằng 9.',
-        'Hàm =MIN(B1:B4) cho kết quả bằng 5.',
-        'Hàm =AVERAGE(B1:B4) cho kết quả bằng 6.'
-      ],
-      correctAnswer: 'Đ,Đ,S,Đ',
-      explanation: 'SUM=24 (Đ), MAX=9 (Đ), MIN=3 chứ không phải 5 (S), AVERAGE=24/4=6 (Đ).'
+      content: 'Trong trang tính Excel có các ô B1=5, B2=9, B3=7, B4=3 thì hàm =SUM(B1:B4) cho kết quả bằng 24.',
+      options: [],
+      correctAnswer: 'Đ',
+      explanation: '5 + 9 + 7 + 3 = 24.'
+    },
+    {
+      grade: '7', kw: 'hàm đơn giản như MAX, MIN, SUM', level: 'VD', type: 'TNDS',
+      content: 'Trong trang tính Excel có các ô B1=5, B2=9, B3=7, B4=3 thì hàm =MAX(B1:B4) cho kết quả bằng 9.',
+      options: [],
+      correctAnswer: 'Đ',
+      explanation: 'Giá trị lớn nhất trong vùng B1:B4 là 9.'
+    },
+    {
+      grade: '7', kw: 'hàm đơn giản như MAX, MIN, SUM', level: 'VD', type: 'TNDS',
+      content: 'Trong trang tính Excel có các ô B1=5, B2=9, B3=7, B4=3 thì hàm =MIN(B1:B4) cho kết quả bằng 5.',
+      options: [],
+      correctAnswer: 'S',
+      explanation: 'Sai vì giá trị nhỏ nhất trong vùng B1:B4 là 3, không phải 5.'
+    },
+    {
+      grade: '7', kw: 'hàm đơn giản như MAX, MIN, SUM', level: 'VD', type: 'TNDS',
+      content: 'Trong trang tính Excel có các ô B1=5, B2=9, B3=7, B4=3 thì hàm =AVERAGE(B1:B4) cho kết quả bằng 6.',
+      options: [],
+      correctAnswer: 'Đ',
+      explanation: 'Trung bình cộng là (5 + 9 + 7 + 3) / 4 = 24 / 4 = 6.'
     },
     {
       grade: '7', kw: 'thuật toán sắp xếp và tìm kiếm', level: 'VDC', type: 'TL',

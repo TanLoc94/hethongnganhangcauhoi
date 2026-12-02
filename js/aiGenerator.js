@@ -261,20 +261,16 @@ Giải thích: [Giải thích ngắn gọn]`;
   }
 
   if (type === 'TNDS') {
-    return `Hãy soạn giúp tôi đúng ${count} câu hỏi TRẮC NGHIỆM ĐÚNG / SAI (mỗi câu có 1 đoạn dẫn và đúng 4 ý a, b, c, d) chuẩn SGK ${subjectName} lớp ${standard.grade} (${bookSeries}):
+    return `Hãy soạn giúp tôi đúng ${count} câu hỏi TRẮC NGHIỆM ĐÚNG / SAI ĐỘC LẬP (mỗi câu là 1 phát biểu/nhận định riêng biệt, đáp án chỉ là Đ hoặc S) chuẩn SGK ${subjectName} lớp ${standard.grade} (${bookSeries}):
 - Chủ đề: ${standard.topic}
 - Tựa bài: ${standard.lessonTitle || standard.unit}
 - Đơn vị kiến thức: ${standard.unit}
 - Yêu cầu cần đạt (TRỌNG TÂM BẮT BUỘC): ${standard.requirement}
 - Mức độ nhận thức: ${levelLabel}${extraNotes ? `\n- Ghi chú thêm: ${extraNotes}` : ''}
 
-Hãy trình bày ĐÚNG ĐỊNH DẠNG sau:
-Câu 1: [Đoạn dẫn tình huống/kiến thức bám sát Yêu cầu cần đạt]
-a) [Nhận định a]
-b) [Nhận định b]
-c) [Nhận định c]
-d) [Nhận định d]
-Đáp án: [Ghi 4 ký tự Đ hoặc S cách nhau dấu phẩy, ví dụ: Đ,Đ,S,Đ]
+Hãy trình bày ĐÚNG ĐỊNH DẠNG sau để nạp thẳng vào phần mềm:
+Câu 1: [Nội dung 1 phát biểu/nhận định bám sát Yêu cầu cần đạt]
+Đáp án: [Chỉ ghi Đ hoặc S]
 Giải thích: [Giải thích ngắn gọn]`;
   }
 
@@ -315,34 +311,58 @@ export function parseAiPastedResult(rawText, fallbackType = 'TNKQ') {
 }
 
 function normalizeQuestionList(arr, type) {
-  return arr.map((item) => {
+  const out = [];
+  arr.forEach((item) => {
+    const content = String(item.content || '').trim();
+    if (content.length <= 3) return;
     if (type === 'TNKQ') {
-      return {
+      out.push({
         type: 'TNKQ',
-        content: String(item.content || '').trim(),
+        content,
         options: Array.isArray(item.options) ? item.options.slice(0, 4).map((o) => String(o).replace(/^[A-D][.)]\s*/i, '').trim()) : ['', '', '', ''],
         correctAnswer: String(item.correctAnswer || 'A').trim().charAt(0).toUpperCase(),
         explanation: String(item.explanation || '').trim()
-      };
+      });
+      return;
     }
     if (type === 'TNDS') {
-      const tokens = String(item.correctAnswer || 'Đ,Đ,S,S').toUpperCase().match(/[ĐDS]/g) || ['Đ', 'Đ', 'S', 'S'];
-      return {
-        type: 'TNDS',
-        content: String(item.content || '').trim(),
-        options: Array.isArray(item.options) ? item.options.slice(0, 4).map((o) => String(o).replace(/^[a-d][.)]\s*/i, '').trim()) : ['', '', '', ''],
-        correctAnswer: [0, 1, 2, 3].map((i) => (tokens[i] === 'S' ? 'S' : 'Đ')).join(','),
-        explanation: String(item.explanation || '').trim()
-      };
+      // Nếu AI vẫn trả về dạng 4 ý cũ -> tự động tách thành 4 câu Đúng/Sai độc lập
+      if (Array.isArray(item.options) && item.options.filter((o) => String(o || '').trim()).length >= 2) {
+        const tokens = String(item.correctAnswer || '').toUpperCase().match(/[ĐDS]/g) || [];
+        const stemClean = content.replace(/[:.]\s*$/, '').trim();
+        item.options.forEach((o, idx) => {
+          const cleanOpt = String(o || '').replace(/^[a-d][.)]\s*/i, '').trim();
+          if (!cleanOpt) return;
+          out.push({
+            type: 'TNDS',
+            content: stemClean && stemClean.length <= 160 ? `${cleanOpt} (${stemClean})` : cleanOpt,
+            options: [],
+            correctAnswer: tokens[idx] === 'S' ? 'S' : 'Đ',
+            explanation: String(item.explanation || '').trim()
+          });
+        });
+      } else {
+        const rawAns = String(item.correctAnswer || 'Đ').trim();
+        const isFalse = /^(?:s|sai|false)/i.test(rawAns);
+        out.push({
+          type: 'TNDS',
+          content,
+          options: [],
+          correctAnswer: isFalse ? 'S' : 'Đ',
+          explanation: String(item.explanation || '').trim()
+        });
+      }
+      return;
     }
-    return {
+    out.push({
       type: 'TL',
-      content: String(item.content || '').trim(),
+      content,
       options: [],
       correctAnswer: String(item.correctAnswer || '').trim(),
       explanation: String(item.explanation || '').trim()
-    };
-  }).filter((q) => q.content.length > 3);
+    });
+  });
+  return out;
 }
 
 export async function generateQuestionsWithAI({
@@ -369,8 +389,8 @@ export async function generateQuestionsWithAI({
     typeDesc = 'Trắc nghiệm 4 phương án A, B, C, D cụ thể (chỉ ghi nội dung phương án, không lặp chữ A. B. ở đầu)';
     jsonFormatExample = '[{"content":"Câu hỏi...","options":["Phương án A","Phương án B","Phương án C","Phương án D"],"correctAnswer":"A","explanation":"..."}]';
   } else if (type === 'TNDS') {
-    typeDesc = 'Trắc nghiệm Đúng/Sai gồm 1 đoạn dẫn tình huống và 4 nhận định a,b,c,d (đáp án dạng Đ,Đ,S,Đ)';
-    jsonFormatExample = '[{"content":"Đoạn dẫn...","options":["Nhận định a","Nhận định b","Nhận định c","Nhận định d"],"correctAnswer":"Đ,Đ,S,Đ","explanation":"..."}]';
+    typeDesc = 'Trắc nghiệm Đúng/Sai độc lập (mỗi câu là 1 phát biểu/nhận định riêng biệt, options là mảng rỗng [], đáp án chỉ là "Đ" hoặc "S")';
+    jsonFormatExample = '[{"content":"Phát biểu/nhận định đúng hoặc sai...","options":[],"correctAnswer":"Đ","explanation":"..."}]';
   } else {
     typeDesc = 'Tự luận kèm đáp án chuẩn và hướng dẫn chấm';
     jsonFormatExample = '[{"content":"Câu hỏi tự luận...","options":[],"correctAnswer":"Đáp án...","explanation":"..."}]';
